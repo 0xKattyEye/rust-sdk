@@ -1428,9 +1428,14 @@ fn validate_origin_header(
     if !config.validate_empty_origin_allowlist && config.allowed_origins.is_empty() {
         return Ok(());
     }
-    let Some(origin_header) = headers.get(http::header::ORIGIN) else {
+    let mut origin_headers = headers.get_all(http::header::ORIGIN).iter();
+    let Some(origin_header) = origin_headers.next() else {
         return Ok(());
     };
+    if origin_headers.next().is_some() {
+        tracing::warn!("rejected request with duplicate Origin headers");
+        return Err(forbidden_response("Forbidden: Multiple Origin headers").into());
+    }
     let origin_str = origin_header
         .to_str()
         .inspect_err(|_| {
@@ -1452,6 +1457,61 @@ fn validate_origin_header(
         return Err(forbidden_response("Forbidden: Origin header is not allowed").into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod validate_origin_header_tests {
+    use super::*;
+
+    fn config_allowing(origins: &[&str]) -> StreamableHttpServerConfig {
+        StreamableHttpServerConfig::default().with_allowed_origins(origins.iter().copied())
+    }
+
+    #[test]
+    fn rejects_disallowed_second_origin_behind_allowed_first() {
+        let config = config_allowing(&["http://localhost:8080"]);
+        let mut headers = HeaderMap::new();
+        headers.append(
+            http::header::ORIGIN,
+            http::HeaderValue::from_static("http://localhost:8080"),
+        );
+        headers.append(
+            http::header::ORIGIN,
+            http::HeaderValue::from_static("https://evil.example"),
+        );
+
+        let err = validate_origin_header(&headers, &config).unwrap_err();
+        assert_eq!(err.into_response().status(), http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn rejects_identical_duplicate_origin_headers() {
+        let config = config_allowing(&["http://localhost:8080"]);
+        let mut headers = HeaderMap::new();
+        headers.append(
+            http::header::ORIGIN,
+            http::HeaderValue::from_static("http://localhost:8080"),
+        );
+        headers.append(
+            http::header::ORIGIN,
+            http::HeaderValue::from_static("http://localhost:8080"),
+        );
+
+        let err = validate_origin_header(&headers, &config).unwrap_err();
+        assert_eq!(err.into_response().status(), http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn accepts_single_allowed_origin() {
+        let config = config_allowing(&["http://localhost:8080"]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::ORIGIN,
+            http::HeaderValue::from_static("http://localhost:8080"),
+        );
+
+        assert!(validate_origin_header(&headers, &config).is_ok());
+    }
 }
 
 /// # Streamable HTTP server
