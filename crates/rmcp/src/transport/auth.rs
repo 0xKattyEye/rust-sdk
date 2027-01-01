@@ -4582,14 +4582,87 @@ impl AuthorizationCallback {
         let mut code = None;
         let mut csrf_token = None;
         let mut issuer = None;
+        let mut error = None;
+        let mut error_description = None;
+        let mut seen_code = false;
+        let mut seen_state = false;
+        let mut seen_iss = false;
+        let mut seen_error = false;
+        let mut seen_error_description = false;
 
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
-                "code" => code = Some(value.into_owned()),
-                "state" => csrf_token = Some(value.into_owned()),
-                "iss" => issuer = Some(value.into_owned()),
+                "code" => {
+                    if seen_code {
+                        return Err(AuthError::AuthorizationFailed(
+                            "Authorization callback contains duplicate code parameter".to_string(),
+                        ));
+                    }
+                    seen_code = true;
+                    if !value.is_empty() {
+                        code = Some(value.into_owned());
+                    }
+                }
+                "state" => {
+                    if seen_state {
+                        return Err(AuthError::AuthorizationFailed(
+                            "Authorization callback contains duplicate state parameter".to_string(),
+                        ));
+                    }
+                    seen_state = true;
+                    if !value.is_empty() {
+                        csrf_token = Some(value.into_owned());
+                    }
+                }
+                "iss" => {
+                    if seen_iss {
+                        return Err(AuthError::AuthorizationFailed(
+                            "Authorization callback contains duplicate iss parameter".to_string(),
+                        ));
+                    }
+                    seen_iss = true;
+                    if value.is_empty() {
+                        return Err(AuthError::AuthorizationFailed(
+                            "Authorization callback contains empty iss parameter".to_string(),
+                        ));
+                    }
+                    issuer = Some(value.into_owned());
+                }
+                "error" => {
+                    if seen_error {
+                        return Err(AuthError::AuthorizationFailed(
+                            "Authorization callback contains duplicate error parameter".to_string(),
+                        ));
+                    }
+                    seen_error = true;
+                    if !value.is_empty() {
+                        error = Some(value.into_owned());
+                    }
+                }
+                "error_description" => {
+                    if seen_error_description {
+                        return Err(AuthError::AuthorizationFailed(
+                            "Authorization callback contains duplicate error_description parameter"
+                                .to_string(),
+                        ));
+                    }
+                    seen_error_description = true;
+                    if !value.is_empty() {
+                        error_description = Some(value.into_owned());
+                    }
+                }
                 _ => {}
             }
+        }
+
+        if let Some(error) = error {
+            let message = match error_description {
+                Some(description) => {
+                    format!("Authorization server returned error '{error}': {description}")
+                }
+                None => format!("Authorization server returned error '{error}'"),
+            };
+            return Err(AuthError::AuthorizationFailed(message));
         }
 
         let code = code.ok_or_else(|| {
@@ -9978,6 +10051,76 @@ mod tests {
             missing_state,
             Err(AuthError::AuthorizationFailed(message)) if message.contains("missing state")
         ));
+    }
+
+    #[test]
+    fn authorization_callback_rejects_oauth_error_responses() {
+        let denied = AuthorizationCallback::from_redirect_url(
+            "http://localhost/callback?error=access_denied&error_description=User%20denied%20access&state=csrf",
+        );
+        assert!(matches!(
+            denied,
+            Err(AuthError::AuthorizationFailed(message))
+                if message.contains("access_denied") && message.contains("User denied access")
+        ));
+
+        let error_only = AuthorizationCallback::from_redirect_url(
+            "http://localhost/callback?error=invalid_request",
+        );
+        assert!(matches!(
+            error_only,
+            Err(AuthError::AuthorizationFailed(message)) if message.contains("invalid_request")
+        ));
+
+        let contradictory = AuthorizationCallback::from_redirect_url(
+            "http://localhost/callback?code=abc&state=csrf&error=access_denied",
+        );
+        assert!(matches!(
+            contradictory,
+            Err(AuthError::AuthorizationFailed(message)) if message.contains("access_denied")
+        ));
+    }
+
+    #[test]
+    fn authorization_callback_rejects_duplicate_and_empty_parameters() {
+        for (url, expected_fragment) in [
+            (
+                "http://localhost/callback?code=first&code=second&state=csrf",
+                "duplicate code",
+            ),
+            (
+                "http://localhost/callback?code=&code=second&state=csrf",
+                "duplicate code",
+            ),
+            (
+                "http://localhost/callback?code=abc&state=first&state=second",
+                "duplicate state",
+            ),
+            (
+                "http://localhost/callback?code=abc&state=csrf&iss=https%3A%2F%2Fa.example&iss=https%3A%2F%2Fb.example",
+                "duplicate iss",
+            ),
+            (
+                "http://localhost/callback?error=access_denied&error=invalid_request&state=csrf",
+                "duplicate error",
+            ),
+            ("http://localhost/callback?code=&state=csrf", "missing code"),
+            ("http://localhost/callback?code=abc&state=", "missing state"),
+            (
+                "http://localhost/callback?code=abc&state=csrf&iss=",
+                "empty iss",
+            ),
+        ] {
+            let result = AuthorizationCallback::from_redirect_url(url);
+            assert!(
+                matches!(
+                    result,
+                    Err(AuthError::AuthorizationFailed(ref message))
+                        if message.contains(expected_fragment)
+                ),
+                "expected error containing '{expected_fragment}' for {url}, got {result:?}"
+            );
+        }
     }
 
     #[rstest]
