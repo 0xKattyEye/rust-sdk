@@ -2725,10 +2725,15 @@ where
         &self,
         requests: crate::model::InputRequests,
     ) -> Result<InputResponses, ServiceError> {
+        if requests.is_empty() {
+            return Ok(InputResponses::new());
+        }
+        let round_ct = self.cancellation_token.child_token();
+        let _round_guard = round_ct.clone().drop_guard();
         let responses = futures::future::try_join_all(
             requests
                 .into_iter()
-                .map(|(key, request)| self.fulfill_input_request(key, request)),
+                .map(|(key, request)| self.fulfill_input_request(key, request, &round_ct)),
         )
         .await?;
         Ok(responses.into_iter().collect())
@@ -2738,11 +2743,12 @@ where
         &self,
         key: String,
         request: InputRequest,
+        round_ct: &tokio_util::sync::CancellationToken,
     ) -> Result<(String, serde_json::Value), ServiceError> {
         let response = match request {
             InputRequest::CreateMessage(request) => {
                 let mut request = ServerRequest::CreateMessageRequest(request);
-                let context = self.input_request_context(&key, &mut request);
+                let context = self.input_request_context(&key, &mut request, round_ct);
                 match self
                     .service
                     .handle_request(request, context)
@@ -2757,7 +2763,7 @@ where
             }
             InputRequest::Elicitation(request) => {
                 let mut request = ServerRequest::ElicitRequest(request);
-                let context = self.input_request_context(&key, &mut request);
+                let context = self.input_request_context(&key, &mut request, round_ct);
                 match self
                     .service
                     .handle_request(request, context)
@@ -2772,7 +2778,7 @@ where
             }
             InputRequest::ListRoots(request) => {
                 let mut request = ServerRequest::ListRootsRequest(request);
-                let context = self.input_request_context(&key, &mut request);
+                let context = self.input_request_context(&key, &mut request, round_ct);
                 match self
                     .service
                     .handle_request(request, context)
@@ -2789,7 +2795,12 @@ where
         Ok((key, response))
     }
 
-    fn input_request_context<T>(&self, key: &str, request: &mut T) -> RequestContext<RoleClient>
+    fn input_request_context<T>(
+        &self,
+        key: &str,
+        request: &mut T,
+        round_ct: &tokio_util::sync::CancellationToken,
+    ) -> RequestContext<RoleClient>
     where
         T: GetMeta<Metadata = crate::model::RequestMetaObject> + GetExtensions,
     {
@@ -2798,7 +2809,7 @@ where
         std::mem::swap(&mut meta, request.get_meta_mut());
         std::mem::swap(&mut extensions, request.extensions_mut());
         RequestContext {
-            ct: tokio_util::sync::CancellationToken::new(),
+            ct: round_ct.child_token(),
             id: NumberOrString::String(Arc::from(key)),
             peer: self.peer.clone(),
             meta,
@@ -3659,6 +3670,135 @@ mod tests {
 
         let merged = peer.list_all_tools_with_cache_hint().await.unwrap();
         assert_eq!(merged.cache_scope, None);
+    }
+
+    #[cfg(all(feature = "elicitation", not(feature = "local")))]
+    async fn run_mrtr_input_request_cancellation(cancel_service: bool) {
+        use std::sync::Mutex;
+
+        use crate::{
+            ClientHandler,
+            model::{
+                ClientCapabilities, ClientConfig, ElicitRequestParams, ElicitResult,
+                ElicitationAction, ElicitationCapability, FormElicitationCapability,
+            },
+        };
+
+        struct CapturingClient {
+            ct_tx: Mutex<Option<tokio::sync::oneshot::Sender<CancellationToken>>>,
+        }
+
+        impl ClientHandler for CapturingClient {
+            fn get_info(&self) -> ClientConfig {
+                let mut info = ClientConfig::default();
+                info.capabilities = ClientCapabilities::builder()
+                    .enable_elicitation_with(
+                        ElicitationCapability::new().with_form(FormElicitationCapability::new()),
+                    )
+                    .build();
+                info
+            }
+
+            async fn create_elicitation(
+                &self,
+                _request: ElicitRequestParams,
+                context: RequestContext<RoleClient>,
+            ) -> Result<ElicitResult, ErrorData> {
+                if let Some(tx) = self.ct_tx.lock().unwrap().take() {
+                    let _ = tx.send(context.ct.clone());
+                }
+                context.ct.cancelled().await;
+                Ok(ElicitResult::new(ElicitationAction::Cancel))
+            }
+        }
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (ct_tx, ct_rx) = tokio::sync::oneshot::channel();
+                let (server_transport, client_transport) = tokio::io::duplex(4096);
+                let mut server =
+                    crate::transport::IntoTransport::<RoleServer, _, _>::into_transport(
+                        server_transport,
+                    );
+                let client = Arc::new(crate::service::serve_directly::<RoleClient, _, _, _, _>(
+                    CapturingClient {
+                        ct_tx: Mutex::new(Some(ct_tx)),
+                    },
+                    client_transport,
+                    Some(crate::model::ServerInfo::default().into()),
+                ));
+
+                let call_client = client.clone();
+                let call_task = tokio::spawn(async move {
+                    call_client
+                        .call_tool(CallToolRequestParams::new("ask"))
+                        .await
+                });
+
+                let Some(ClientJsonRpcMessage::Request(request)) = server.receive().await else {
+                    panic!("expected call_tool request");
+                };
+                let mut requests = crate::model::InputRequests::new();
+                requests.insert(
+                    "elicit-1".to_string(),
+                    InputRequest::Elicitation(crate::model::ElicitRequest::new(
+                        crate::model::ElicitRequestParams::FormElicitationParams {
+                            meta: None,
+                            message: "Need input".to_string(),
+                            requested_schema: serde_json::from_value(serde_json::json!({
+                                "type": "object",
+                                "properties": {}
+                            }))
+                            .unwrap(),
+                        },
+                    )),
+                );
+                server
+                    .send(ServerJsonRpcMessage::response(
+                        ServerResult::InputRequiredResult(
+                            crate::model::InputRequiredResult::from_input_requests(requests),
+                        ),
+                        request.id,
+                    ))
+                    .await
+                    .unwrap();
+
+                let ct = tokio::time::timeout(Duration::from_secs(5), ct_rx)
+                    .await
+                    .expect("elicitation handler was never invoked")
+                    .expect("ct sender dropped");
+
+                if cancel_service {
+                    client.cancellation_token().cancel();
+                } else {
+                    call_task.abort();
+                }
+                let _ = call_task.await;
+
+                tokio::time::timeout(Duration::from_secs(5), ct.cancelled())
+                    .await
+                    .expect("MRTR input request CancellationToken was not cancelled");
+
+                Arc::try_unwrap(client)
+                    .ok()
+                    .expect("call task released client")
+                    .cancel()
+                    .await
+                    .unwrap();
+            })
+            .await;
+    }
+
+    #[cfg(all(feature = "elicitation", not(feature = "local")))]
+    #[tokio::test]
+    async fn mrtr_input_request_cancels_when_service_closes() {
+        run_mrtr_input_request_cancellation(true).await;
+    }
+
+    #[cfg(all(feature = "elicitation", not(feature = "local")))]
+    #[tokio::test]
+    async fn mrtr_input_request_cancels_when_call_future_is_dropped() {
+        run_mrtr_input_request_cancellation(false).await;
     }
 }
 
