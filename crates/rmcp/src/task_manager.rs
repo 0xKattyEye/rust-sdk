@@ -104,7 +104,9 @@ impl TaskContext {
     /// Update the task's human-readable status message.
     pub fn set_status_message(&self, message: impl Into<String>) {
         let mut inner = self.inner.lock().expect("task manager lock poisoned");
-        if let Some(entry) = inner.tasks.get_mut(&self.task_id) {
+        if let Some(entry) = inner.tasks.get_mut(&self.task_id)
+            && entry.terminal.is_none()
+        {
             entry.task.status_message = Some(message.into());
             entry.touch();
         }
@@ -388,6 +390,16 @@ impl TaskManager {
                     std::panic::resume_unwind(panic);
                 }
             };
+        if self
+            .inner
+            .lock()
+            .expect("task manager lock poisoned")
+            .tasks
+            .get(&task_id)
+            .is_none_or(|entry| entry.terminal.is_some())
+        {
+            return task;
+        }
         let inner = self.inner.clone();
         let id_for_task = task_id.clone();
         let originating_request = crate::service::ORIGINATING_REQUEST
@@ -439,11 +451,13 @@ impl TaskManager {
             .get_mut(&task_id)
         {
             // Only store the handle while the operation is still running: if
-            // it already settled, the completion path above ran first and a
-            // stored handle would never be cleared.
+            // it already settled (e.g. expired or shut down), abort rather than
+            // leak a detached operation.
             Some(entry) => {
                 if entry.terminal.is_none() {
                     entry.join_handle = Some(handle);
+                } else {
+                    handle.abort();
                 }
             }
             // The entry is gone: shutdown() drained the map between the
@@ -1151,5 +1165,112 @@ mod tests {
             }
         }
         panic!("task operation did not run");
+    }
+
+    #[tokio::test]
+    async fn set_status_message_does_not_mutate_terminal_task() {
+        let manager = TaskManager::new();
+        let ctx_holder = Arc::new(Mutex::new(None::<Arc<TaskContext>>));
+        let ready = Arc::new(tokio::sync::Notify::new());
+
+        let ctx_holder_in_factory = ctx_holder.clone();
+        let ready_in_factory = ready.clone();
+        let task = manager.spawn(
+            TaskOptions::default().with_ttl_ms(Some(60_000)),
+            move |ctx| {
+                let ctx = Arc::new(ctx);
+                *ctx_holder_in_factory.lock().unwrap() = Some(ctx.clone());
+                ready_in_factory.notify_one();
+                Box::pin(async move {
+                    std::future::pending::<()>().await;
+                    Ok(ok_result("never"))
+                })
+            },
+        );
+
+        ready.notified().await;
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            inner.tasks.get_mut(&task.task_id).unwrap().created =
+                Instant::now() - std::time::Duration::from_secs(61);
+            TaskManager::sweep_expired(&mut inner);
+        }
+
+        let terminal = manager.get_task(&task.task_id).unwrap();
+        assert_eq!(terminal.status(), TaskStatus::Failed);
+
+        // Backdate `last_updated_at` so any spurious `entry.touch()` is guaranteed to differ.
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            inner
+                .tasks
+                .get_mut(&task.task_id)
+                .unwrap()
+                .task
+                .last_updated_at = "2020-01-01T00:00:00Z".to_string();
+        }
+        let before = manager.get_task(&task.task_id).unwrap();
+
+        ctx_holder
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .set_status_message("late status update");
+
+        let after = manager.get_task(&task.task_id).unwrap();
+        assert_eq!(after.status(), TaskStatus::Failed);
+        assert_eq!(
+            after.task.status_message, before.task.status_message,
+            "set_status_message must not overwrite a terminal task's status_message"
+        );
+        assert_eq!(
+            after.task.last_updated_at, before.task.last_updated_at,
+            "set_status_message must not advance a terminal task's last_updated_at"
+        );
+
+        manager.shutdown();
+    }
+
+    #[tokio::test]
+    async fn spawn_aborts_operation_when_entry_is_already_terminal() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let manager = TaskManager::new();
+        let manager_for_factory = manager.clone();
+        let operation_ran = Arc::new(AtomicBool::new(false));
+        let operation_ran_in_task = operation_ran.clone();
+
+        let task = manager.spawn(
+            TaskOptions::default().with_ttl_ms(Some(60_000)),
+            move |_ctx| {
+                // Expire the inserted task via sweep_expired while the factory is still running
+                // so the entry becomes terminal while remaining in the retention map.
+                {
+                    let mut inner = manager_for_factory.inner.lock().unwrap();
+                    for entry in inner.tasks.values_mut() {
+                        entry.created = Instant::now() - std::time::Duration::from_secs(61);
+                    }
+                    TaskManager::sweep_expired(&mut inner);
+                }
+                Box::pin(async move {
+                    operation_ran_in_task.store(true, Ordering::SeqCst);
+                    Ok(ok_result("should not run"))
+                })
+            },
+        );
+
+        assert_eq!(
+            manager.get_task(&task.task_id).unwrap().status(),
+            TaskStatus::Failed
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !operation_ran.load(Ordering::SeqCst),
+            "spawned operation must not run detached after the task became terminal"
+        );
+
+        manager.shutdown();
     }
 }
