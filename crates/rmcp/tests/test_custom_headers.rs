@@ -1402,3 +1402,178 @@ mod origin_validation {
         assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
     }
 }
+
+#[cfg(all(feature = "transport-streamable-http-server", feature = "server"))]
+mod non_utf8_singleton_header_tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header::CONTENT_TYPE};
+    use http_body_util::{BodyExt, Full};
+    use rmcp::{
+        handler::server::ServerHandler,
+        model::{ServerCapabilities, ServerConfig},
+        transport::streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+        },
+    };
+    use serde_json::json;
+
+    #[derive(Clone)]
+    struct TestHandler;
+
+    impl ServerHandler for TestHandler {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().build())
+        }
+    }
+
+    fn make_service() -> StreamableHttpService<TestHandler, LocalSessionManager> {
+        StreamableHttpService::new(
+            || Ok(TestHandler),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        )
+    }
+
+    fn init_body() -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "1.0.0" }
+            }
+        })
+        .to_string()
+    }
+
+    async fn response_text(
+        response: http::Response<
+            http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible>,
+        >,
+    ) -> String {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn post_rejects_non_utf8_session_id_header() {
+        let service = make_service();
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        headers.insert(
+            http::HeaderName::from_static("mcp-session-id"),
+            HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+        );
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .version(http::Version::HTTP_11)
+            .header("host", "localhost:8080")
+            .body(Full::new(Bytes::from(init_body())))
+            .unwrap();
+        let (mut parts, body) = request.into_parts();
+        parts.headers.extend(headers);
+        let request = Request::from_parts(parts, body);
+
+        let response = service.handle(request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response_text(response).await;
+        assert!(
+            body.contains("Invalid Mcp-Session-Id header encoding"),
+            "unexpected body: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_rejects_non_utf8_last_event_id_instead_of_opening_fresh_stream() {
+        let service = make_service();
+        let init_request = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", "localhost:8080")
+            .header(CONTENT_TYPE, "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Full::new(Bytes::from(init_body())))
+            .unwrap();
+        let init_response = service.handle(init_request).await;
+        assert_eq!(init_response.status(), StatusCode::OK);
+        let session_id = init_response
+            .headers()
+            .get("mcp-session-id")
+            .expect("session id header")
+            .clone();
+
+        let get_request = Request::builder()
+            .method(Method::GET)
+            .uri("/mcp")
+            .header("host", "localhost:8080")
+            .header("accept", "text/event-stream")
+            .header("mcp-session-id", session_id)
+            .header(
+                "last-event-id",
+                HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+            )
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+
+        let response = service.handle(get_request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response_text(response).await;
+        assert!(
+            body.contains("Invalid Last-Event-Id header encoding"),
+            "unexpected body: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_and_non_legacy_get_reject_non_utf8_headers() {
+        let service = make_service();
+        let delete_request = Request::builder()
+            .method(Method::DELETE)
+            .uri("/mcp")
+            .header("host", "localhost:8080")
+            .header(
+                "mcp-session-id",
+                HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+            )
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+
+        let delete_response = service.handle(delete_request).await;
+        assert_eq!(delete_response.status(), StatusCode::BAD_REQUEST);
+        let delete_body = response_text(delete_response).await;
+        assert!(
+            delete_body.contains("Invalid Mcp-Session-Id header encoding"),
+            "unexpected delete body: {delete_body}"
+        );
+
+        let non_legacy_get = Request::builder()
+            .method(Method::GET)
+            .uri("/mcp")
+            .header("host", "localhost:8080")
+            .header("accept", "text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header(
+                "last-event-id",
+                HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+            )
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let get_response = service.handle(non_legacy_get).await;
+        assert_eq!(get_response.status(), StatusCode::BAD_REQUEST);
+        let get_body = response_text(get_response).await;
+        assert!(
+            get_body.contains("Invalid Last-Event-Id header encoding"),
+            "unexpected non-legacy get body: {get_body}"
+        );
+    }
+}

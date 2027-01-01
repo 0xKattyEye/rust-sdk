@@ -485,6 +485,19 @@ fn validate_protocol_version_header(
     Ok(())
 }
 
+fn parse_optional_utf8_header<'a>(
+    headers: &'a http::HeaderMap,
+    name: &str,
+) -> Result<Option<&'a str>, BoxResponse> {
+    match headers.get(name) {
+        Some(value) => value.to_str().map(Some).map_err(|_| {
+            tracing::warn!("rejected request with non-UTF-8 {name} header");
+            bad_request_response(&format!("Bad Request: Invalid {name} header encoding"))
+        }),
+        None => Ok(None),
+    }
+}
+
 fn message_has_per_request_protocol_version(message: &ClientJsonRpcMessage) -> bool {
     match message {
         ClientJsonRpcMessage::Request(request) => {
@@ -2235,10 +2248,8 @@ where
         let request_uses_legacy_protocol = is_legacy_request(None, request.headers())?;
         let legacy_request = self.config.legacy_session_mode && request_uses_legacy_protocol;
         if !legacy_request {
-            let Some(last_event_id) = request
-                .headers()
-                .get(HEADER_LAST_EVENT_ID)
-                .and_then(|value| value.to_str().ok())
+            let Some(last_event_id) =
+                parse_optional_utf8_header(request.headers(), HEADER_LAST_EVENT_ID)?
             else {
                 return Ok(method_not_allowed_response());
             };
@@ -2259,12 +2270,9 @@ where
             ));
         }
         // check session id
-        let session_id = request
-            .headers()
-            .get(HEADER_SESSION_ID)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_owned().into());
-        let Some(session_id) = session_id else {
+        let Some(session_id) = parse_optional_utf8_header(request.headers(), HEADER_SESSION_ID)?
+            .map(|s| s.to_owned().into())
+        else {
             return Ok(session_id_required_response());
         };
         // check if session exists
@@ -2282,11 +2290,8 @@ where
         // Validate MCP-Protocol-Version header (per 2025-06-18 spec)
         validate_protocol_version_header(&parts.headers, false)?;
         // check if last event id is provided
-        let last_event_id = parts
-            .headers
-            .get(HEADER_LAST_EVENT_ID)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_owned());
+        let last_event_id =
+            parse_optional_utf8_header(&parts.headers, HEADER_LAST_EVENT_ID)?.map(str::to_owned);
         if let Some(last_event_id) = last_event_id {
             match self
                 .session_manager
@@ -2404,11 +2409,8 @@ where
 
         if use_session {
             // do we have a session id?
-            let session_id = part
-                .headers
-                .get(HEADER_SESSION_ID)
-                .and_then(|v| v.to_str().ok());
-            if let Some(session_id) = session_id {
+            if let Some(session_id) = parse_optional_utf8_header(&part.headers, HEADER_SESSION_ID)?
+            {
                 let session_id = session_id.to_owned().into();
                 let has_session = self
                     .session_manager
@@ -2734,12 +2736,9 @@ where
             return Ok(method_not_allowed_response());
         }
         // check session id
-        let session_id = request
-            .headers()
-            .get(HEADER_SESSION_ID)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_owned().into());
-        let Some(session_id) = session_id else {
+        let Some(session_id) = parse_optional_utf8_header(request.headers(), HEADER_SESSION_ID)?
+            .map(|s| s.to_owned().into())
+        else {
             return Ok(session_id_required_response());
         };
         // Serialize with any restore already in flight before checking
