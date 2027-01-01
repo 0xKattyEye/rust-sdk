@@ -564,7 +564,8 @@ macro_rules! server_handler_methods {
             context: RequestContext<RoleServer>,
         ) -> impl Future<Output = Result<ListResourcesResult, McpError>> + MaybeSendFuture + '_ {
             std::future::ready(if self.get_info().capabilities.resources.is_some() {
-                Ok(ListResourcesResult::default())
+                crate::handler::server::common::reject_cursor(request.as_ref())
+                    .map(|()| ListResourcesResult::default())
             } else {
                 Err(McpError::method_not_found::<ListResourcesRequestMethod>())
             })
@@ -577,7 +578,8 @@ macro_rules! server_handler_methods {
                + MaybeSendFuture
                + '_ {
             std::future::ready(if self.get_info().capabilities.resources.is_some() {
-                Ok(ListResourceTemplatesResult::default())
+                crate::handler::server::common::reject_cursor(request.as_ref())
+                    .map(|()| ListResourceTemplatesResult::default())
             } else {
                 Err(McpError::method_not_found::<ListResourceTemplatesRequestMethod>())
             })

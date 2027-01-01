@@ -4,7 +4,7 @@
 use rmcp::{
     RoleClient, RoleServer, ServerHandler, Service, ServiceError, ServiceExt,
     handler::server::router::{Router, prompt::PromptRouter, tool::ToolRouter},
-    model::{ErrorCode, PaginatedRequestParams},
+    model::{ErrorCode, PaginatedRequestParams, ServerCapabilities, ServerConfig},
     prompt_handler,
     service::RunningService,
     tool_handler,
@@ -28,6 +28,15 @@ impl MacroServer {
 #[tool_handler(router = self.tool_router)]
 #[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for MacroServer {}
+
+#[derive(Debug, Clone)]
+struct DefaultResourcesServer;
+
+impl ServerHandler for DefaultResourcesServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_resources().build())
+    }
+}
 
 #[derive(Debug, Clone)]
 struct PlainServer;
@@ -104,6 +113,45 @@ async fn prompt_handler_should_list_prompts_when_no_cursor_is_sent() {
     let client = connect(MacroServer::new()).await;
 
     let result = client.list_prompts(None).await.expect("prompts/list");
+
+    assert_eq!(result.next_cursor, None);
+}
+
+#[tokio::test]
+async fn default_list_resources_should_reject_a_cursor_it_never_issued() {
+    let client = connect(DefaultResourcesServer).await;
+
+    let result = client.list_resources(unissued_cursor()).await;
+
+    assert_eq!(error_code(result), ErrorCode::INVALID_PARAMS);
+}
+
+#[tokio::test]
+async fn default_list_resource_templates_should_reject_a_cursor_it_never_issued() {
+    let client = connect(DefaultResourcesServer).await;
+
+    let result = client.list_resource_templates(unissued_cursor()).await;
+
+    assert_eq!(error_code(result), ErrorCode::INVALID_PARAMS);
+}
+
+#[tokio::test]
+async fn default_list_resources_should_list_when_no_cursor_is_sent() {
+    let client = connect(DefaultResourcesServer).await;
+
+    let result = client.list_resources(None).await.expect("resources/list");
+
+    assert_eq!(result.next_cursor, None);
+}
+
+#[tokio::test]
+async fn default_list_resource_templates_should_list_when_no_cursor_is_sent() {
+    let client = connect(DefaultResourcesServer).await;
+
+    let result = client
+        .list_resource_templates(None)
+        .await
+        .expect("resources/templates/list");
 
     assert_eq!(result.next_cursor, None);
 }
