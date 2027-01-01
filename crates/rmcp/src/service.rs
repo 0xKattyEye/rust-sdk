@@ -901,7 +901,6 @@ impl<R: ServiceRole> RequestHandle<R> {
         let max_total_timeout = self.options.max_total_timeout;
         let reset_timeout_on_progress = self.options.reset_timeout_on_progress;
 
-        let has_progress_reset_rx = self.progress_reset_rx.is_some();
         let progress_token = self.progress_token.clone();
 
         let result = match (timeout, max_total_timeout, reset_timeout_on_progress) {
@@ -935,22 +934,11 @@ impl<R: ServiceRole> RequestHandle<R> {
                 self.registration.state.as_ptr(),
             ) && self.id == self.registration.id);
         if cleanup_registration {
-            if result.is_err() {
-                if let Some((_, original_sender)) = &self.progress_reset_rx {
-                    let mut watchers = self.peer.progress_timeout_watchers.write().await;
-                    if watchers.get(&progress_token).is_some_and(|sender| {
-                        original_sender
-                            .upgrade()
-                            .is_some_and(|original| original.same_channel(sender))
-                    }) {
-                        watchers.remove(&progress_token);
-                    }
-                }
-            } else {
-                Self::cleanup_progress_timeout_watcher(
+            if let Some((_, original_sender)) = &self.progress_reset_rx {
+                remove_progress_timeout_watcher(
                     &self.peer.progress_timeout_watchers,
                     &progress_token,
-                    has_progress_reset_rx,
+                    original_sender,
                 )
                 .await;
             }
@@ -1034,12 +1022,14 @@ impl<R: ServiceRole> RequestHandle<R> {
 
     /// Cancel this request
     pub async fn cancel(self, reason: Option<String>) -> Result<(), ServiceError> {
-        Self::cleanup_progress_timeout_watcher(
-            &self.peer.progress_timeout_watchers,
-            &self.progress_token,
-            self.progress_reset_rx.is_some(),
-        )
-        .await;
+        if let Some((_, original_sender)) = &self.progress_reset_rx {
+            remove_progress_timeout_watcher(
+                &self.peer.progress_timeout_watchers,
+                &self.progress_token,
+                original_sender,
+            )
+            .await;
+        }
         self.peer.unregister_subscription(&self.id);
         let notification = CancelledNotification {
             params: CancelledNotificationParam {
@@ -1053,18 +1043,34 @@ impl<R: ServiceRole> RequestHandle<R> {
         self.peer.send_notification(notification.into()).await?;
         Ok(())
     }
+}
 
-    async fn cleanup_progress_timeout_watcher(
-        progress_timeout_watchers: &ProgressTimeoutWatchers,
-        progress_token: &ProgressToken,
-        has_progress_reset_rx: bool,
-    ) {
-        if has_progress_reset_rx {
-            progress_timeout_watchers
-                .write()
-                .await
-                .remove(progress_token);
-        }
+async fn remove_progress_timeout_watcher_if_same(
+    progress_timeout_watchers: &ProgressTimeoutWatchers,
+    progress_token: &ProgressToken,
+    expected: &mpsc::Sender<()>,
+) {
+    let mut watchers = progress_timeout_watchers.write().await;
+    if watchers
+        .get(progress_token)
+        .is_some_and(|current| current.same_channel(expected))
+    {
+        watchers.remove(progress_token);
+    }
+}
+
+async fn remove_progress_timeout_watcher(
+    progress_timeout_watchers: &ProgressTimeoutWatchers,
+    progress_token: &ProgressToken,
+    original_sender: &mpsc::WeakSender<()>,
+) {
+    if let Some(expected) = original_sender.upgrade() {
+        remove_progress_timeout_watcher_if_same(
+            progress_timeout_watchers,
+            progress_token,
+            &expected,
+        )
+        .await;
     }
 }
 
@@ -1315,11 +1321,13 @@ impl<R: ServiceRole> Peer<R> {
             .await
             .is_err()
         {
-            if progress_reset_rx.is_some() {
-                self.progress_timeout_watchers
-                    .write()
-                    .await
-                    .remove(&progress_token);
+            if let Some((_, original_sender)) = &progress_reset_rx {
+                remove_progress_timeout_watcher(
+                    &self.progress_timeout_watchers,
+                    &progress_token,
+                    original_sender,
+                )
+                .await;
             }
             self.unregister_subscription(&id);
             return Err(ServiceError::TransportClosed);
@@ -1437,10 +1445,12 @@ impl<R: ServiceRole> Peer<R> {
                     tracing::trace!(?progress_token, "progress timeout watcher channel is full");
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.progress_timeout_watchers
-                        .write()
-                        .await
-                        .remove(progress_token);
+                    remove_progress_timeout_watcher_if_same(
+                        &self.progress_timeout_watchers,
+                        progress_token,
+                        &sender,
+                    )
+                    .await;
                 }
             }
         }
@@ -3062,5 +3072,162 @@ mod request_timeout_tests {
                 running.cancel().await.unwrap();
             })
             .await;
+    }
+
+    #[cfg(feature = "client")]
+    #[tokio::test(start_paused = true)]
+    async fn completed_request_preserves_reused_progress_token_watcher() {
+        let (peer, mut outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let options = || {
+            PeerRequestOptions::with_timeout(Duration::from_millis(20)).reset_timeout_on_progress()
+        };
+        let first = peer
+            .send_request_with_option(
+                crate::model::ClientRequest::PingRequest(Default::default()),
+                options(),
+            )
+            .await
+            .unwrap();
+        let PeerSinkMessage::Request {
+            responder: first_responder,
+            ..
+        } = outbound.recv().await.unwrap()
+        else {
+            panic!("expected first request");
+        };
+
+        let second = peer
+            .send_request_with_option(
+                crate::model::ClientRequest::PingRequest(Default::default()),
+                options(),
+            )
+            .await
+            .unwrap();
+        let PeerSinkMessage::Request {
+            responder: second_responder,
+            ..
+        } = outbound.recv().await.unwrap()
+        else {
+            panic!("expected second request");
+        };
+
+        // Move `second`'s watcher under `first.progress_token` (replacing `first`'s sender,
+        // as happens when two requests share a caller-supplied progress token).
+        let token = first.progress_token.clone();
+        {
+            let mut watchers = peer.progress_timeout_watchers.write().await;
+            let second_sender = watchers
+                .remove(&second.progress_token)
+                .expect("second watcher registered");
+            watchers.insert(token.clone(), second_sender);
+        }
+
+        // Completing `first` must only remove its own watcher, leaving `second`'s live watcher.
+        first_responder
+            .send(Ok(crate::model::ServerResult::EmptyResult(
+                crate::model::EmptyObject {},
+            )))
+            .unwrap();
+        assert!(first.await_response().await.is_ok());
+
+        assert!(
+            peer.progress_timeout_watchers
+                .read()
+                .await
+                .contains_key(&token),
+            "completed earlier request evicted newer request's progress timeout watcher"
+        );
+
+        let waiter = tokio::spawn(second.await_response());
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        peer.notify_progress_timeout_watcher(&token).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !waiter.is_finished(),
+            "second request timed out because its progress watcher was evicted"
+        );
+        second_responder
+            .send(Ok(crate::model::ServerResult::EmptyResult(
+                crate::model::EmptyObject {},
+            )))
+            .unwrap();
+        assert!(waiter.await.unwrap().is_ok());
+    }
+
+    #[cfg(feature = "client")]
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_request_preserves_reused_progress_token_watcher() {
+        let (peer, mut outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let options = || {
+            PeerRequestOptions::with_timeout(Duration::from_millis(20)).reset_timeout_on_progress()
+        };
+        let first = peer
+            .send_request_with_option(
+                crate::model::ClientRequest::PingRequest(Default::default()),
+                options(),
+            )
+            .await
+            .unwrap();
+        drop(outbound.recv().await.unwrap());
+
+        let second = peer
+            .send_request_with_option(
+                crate::model::ClientRequest::PingRequest(Default::default()),
+                options(),
+            )
+            .await
+            .unwrap();
+        let PeerSinkMessage::Request {
+            responder: second_responder,
+            ..
+        } = outbound.recv().await.unwrap()
+        else {
+            panic!("expected second request");
+        };
+
+        let token = first.progress_token.clone();
+        {
+            let mut watchers = peer.progress_timeout_watchers.write().await;
+            let second_sender = watchers
+                .remove(&second.progress_token)
+                .expect("second watcher registered");
+            watchers.insert(token.clone(), second_sender);
+        }
+
+        let cancel_ack = tokio::spawn(async move {
+            let PeerSinkMessage::Notification { responder, .. } =
+                outbound.recv().await.expect("cancel notification")
+            else {
+                panic!("expected cancel notification");
+            };
+            let _ = responder.send(Ok(()));
+        });
+        first.cancel(Some("superseded".into())).await.unwrap();
+        cancel_ack.await.unwrap();
+
+        assert!(
+            peer.progress_timeout_watchers
+                .read()
+                .await
+                .contains_key(&token),
+            "cancelled earlier request evicted newer request's progress timeout watcher"
+        );
+
+        let waiter = tokio::spawn(second.await_response());
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        peer.notify_progress_timeout_watcher(&token).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !waiter.is_finished(),
+            "second request timed out because its progress watcher was evicted"
+        );
+        second_responder
+            .send(Ok(crate::model::ServerResult::EmptyResult(
+                crate::model::EmptyObject {},
+            )))
+            .unwrap();
+        assert!(waiter.await.unwrap().is_ok());
     }
 }
