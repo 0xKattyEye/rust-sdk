@@ -122,27 +122,175 @@ pub(super) fn validate_custom_header(name: &http::HeaderName) -> Result<(), Stri
     Ok(())
 }
 
+fn is_ows(c: char) -> bool {
+    matches!(c, ' ' | '\t')
+}
+
+/// RFC 9110 §5.6.2 token character.
+fn is_tchar(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '!' | '#'
+                | '$'
+                | '%'
+                | '&'
+                | '\''
+                | '*'
+                | '+'
+                | '-'
+                | '.'
+                | '^'
+                | '_'
+                | '`'
+                | '|'
+                | '~'
+        )
+}
+
+/// Splits a leading RFC 9110 `token` (`1*tchar`) from `input`.
+fn split_token(input: &str) -> Option<(&str, &str)> {
+    let end = input.find(|c: char| !is_tchar(c)).unwrap_or(input.len());
+    (end > 0).then(|| (&input[..end], &input[end..]))
+}
+
+/// Parses the body of an RFC 9110 quoted-string right after the opening `"`,
+/// returning `(unescaped_value, remaining_after_closing_quote)`.
+fn parse_quoted_string(input: &str) -> Option<(String, &str)> {
+    let mut out = String::new();
+    let mut chars = input.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, &input[idx + 1..])),
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                out.push(escaped);
+            }
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+/// Advances past the next comma outside a quoted-string, returning the slice after it.
+fn skip_to_next_comma_outside_quotes(input: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else {
+            match ch {
+                '"' => in_quotes = true,
+                ',' => return &input[idx + 1..],
+                _ => {}
+            }
+        }
+    }
+    ""
+}
+
+/// Returns `true` when `input` starts with `token BWS "="` (an `auth-param`
+/// rather than a new challenge's `auth-scheme` or `token68`).
+fn starts_with_auth_param(input: &str) -> bool {
+    let Some((_, after_name)) = split_token(input.trim_start_matches(is_ows)) else {
+        return false;
+    };
+    let before_eq = after_name.trim_start_matches(is_ows);
+    before_eq
+        .strip_prefix('=')
+        .is_some_and(|after_eq| !after_eq.starts_with('='))
+}
+
 /// Extracts the `scope=` parameter from a `WWW-Authenticate` header value.
 /// Handles both quoted (`scope="files:read files:write"`) and unquoted (`scope=read:data`) forms.
 pub(super) fn extract_scope_from_header(header: &str) -> Option<String> {
-    let header_lowercase = header.to_ascii_lowercase();
-    let scope_key = "scope=";
+    let mut rest = header.trim_matches(is_ows);
 
-    if let Some(pos) = header_lowercase.find(scope_key) {
-        let start = pos + scope_key.len();
-        let value_slice = &header[start..];
+    while !rest.is_empty() {
+        // Skip empty list elements and OWS before a challenge (RFC 9110 §5.6.1.2).
+        rest = rest.trim_start_matches(|c: char| c == ',' || is_ows(c));
+        let Some((scheme, after_scheme)) = split_token(rest) else {
+            break;
+        };
+        let had_ws = after_scheme.starts_with(is_ows);
+        rest = after_scheme.trim_start_matches(is_ows);
+        if rest.is_empty() {
+            break;
+        }
+        if !had_ws {
+            if let Some(after_comma) = rest.strip_prefix(',') {
+                rest = after_comma;
+                continue;
+            }
+            rest = skip_to_next_comma_outside_quotes(rest);
+            continue;
+        }
 
-        if let Some(stripped) = value_slice.strip_prefix('"') {
-            if let Some(end_quote) = stripped.find('"') {
-                return Some(stripped[..end_quote].to_string());
+        let is_bearer = scheme.eq_ignore_ascii_case("bearer");
+        let mut found_scope: Option<Option<String>> = None;
+
+        while !rest.is_empty() {
+            let checkpoint = rest;
+            let Some((name, after_name)) = split_token(rest) else {
+                if let Some(after_comma) = rest.strip_prefix(',') {
+                    rest = after_comma.trim_start_matches(is_ows);
+                    continue;
+                }
+                rest = skip_to_next_comma_outside_quotes(rest);
+                break;
+            };
+
+            let before_eq = after_name.trim_start_matches(is_ows);
+            if let Some(after_eq) = before_eq.strip_prefix('=') {
+                if after_eq.starts_with('=') {
+                    // `token68` trailing `=` padding rather than an `auth-param`.
+                    rest = skip_to_next_comma_outside_quotes(after_eq);
+                    break;
+                }
+                let value_start = after_eq.trim_start_matches(is_ows);
+                let (value, after_value) = if let Some(quoted) = value_start.strip_prefix('"') {
+                    let Some((unescaped, after_quote)) = parse_quoted_string(quoted) else {
+                        rest = "";
+                        break;
+                    };
+                    (Some(unescaped), after_quote)
+                } else {
+                    let end = value_start
+                        .find(|c: char| c == ',' || c == ';' || c.is_whitespace())
+                        .unwrap_or(value_start.len());
+                    let value = (end > 0).then(|| value_start[..end].to_string());
+                    (value, &value_start[end..])
+                };
+                if is_bearer && found_scope.is_none() && name.eq_ignore_ascii_case("scope") {
+                    found_scope = Some(value.filter(|v| !v.is_empty()));
+                }
+                rest = after_value.trim_start_matches(is_ows);
+                if let Some(after_comma) = rest.strip_prefix(',') {
+                    rest = after_comma.trim_start_matches(|c: char| c == ',' || is_ows(c));
+                    if rest.is_empty() || !starts_with_auth_param(rest) {
+                        break;
+                    }
+                } else if !rest.is_empty() {
+                    break;
+                }
+            } else {
+                rest = checkpoint;
+                if is_bearer {
+                    break;
+                }
+                rest = skip_to_next_comma_outside_quotes(rest);
             }
-        } else {
-            let end = value_slice
-                .find(|c: char| c == ',' || c == ';' || c.is_whitespace())
-                .unwrap_or(value_slice.len());
-            if end > 0 {
-                return Some(value_slice[..end].to_string());
-            }
+        }
+
+        if let Some(scope) = found_scope {
+            return scope;
         }
     }
 
@@ -429,6 +577,76 @@ mod tests {
     #[test]
     fn extract_scope_empty_header() {
         assert_eq!(extract_scope_from_header("Bearer"), None);
+    }
+
+    #[test]
+    fn extract_scope_ignores_scope_inside_quoted_parameter_values() {
+        let header = r#"Bearer error="insufficient_scope", error_description="missing scope=admin", scope="files:read""#;
+        assert_eq!(
+            extract_scope_from_header(header),
+            Some("files:read".to_string())
+        );
+
+        let without_scope =
+            r#"Bearer error="invalid_token", error_description="requires scope=admin""#;
+        assert_eq!(extract_scope_from_header(without_scope), None);
+
+        let in_realm = r#"Bearer realm="https://example.com/?scope=bad", scope="files:read""#;
+        assert_eq!(
+            extract_scope_from_header(in_realm),
+            Some("files:read".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_scope_ignores_parameter_name_suffixes() {
+        let header = r#"Bearer resource_scope="other", scope="files:read""#;
+        assert_eq!(
+            extract_scope_from_header(header),
+            Some("files:read".to_string())
+        );
+
+        let only_suffix = r#"Bearer resource_scope="other""#;
+        assert_eq!(extract_scope_from_header(only_suffix), None);
+    }
+
+    #[test]
+    fn extract_scope_handles_escaped_quotes_and_multiple_challenges() {
+        let escaped = r#"Bearer scope="files:\"special\" files:read", error="insufficient_scope""#;
+        assert_eq!(
+            extract_scope_from_header(escaped),
+            Some(r#"files:"special" files:read"#.to_string())
+        );
+
+        let multi = r#"Basic realm="a, Bearer scope=bad", Bearer error="insufficient_scope", scope="files:read files:write""#;
+        assert_eq!(
+            extract_scope_from_header(multi),
+            Some("files:read files:write".to_string())
+        );
+
+        let non_bearer_only = r#"Basic scope="not-bearer""#;
+        assert_eq!(extract_scope_from_header(non_bearer_only), None);
+
+        let token68 = r#"Bearer abc==, Bearer scope="files:read""#;
+        assert_eq!(
+            extract_scope_from_header(token68),
+            Some("files:read".to_string())
+        );
+
+        let bws_and_case = r#"BEARER SCOPE = "files:read""#;
+        assert_eq!(
+            extract_scope_from_header(bws_and_case),
+            Some("files:read".to_string())
+        );
+
+        assert_eq!(
+            extract_scope_from_header(r#"Bearer error="insufficient_scope", scope="""#),
+            None
+        );
+        assert_eq!(
+            extract_scope_from_header(r#"Bearer error="unterminated, scope="files:read""#),
+            None
+        );
     }
 
     #[test]
