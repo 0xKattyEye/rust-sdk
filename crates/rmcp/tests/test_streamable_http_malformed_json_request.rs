@@ -234,3 +234,83 @@ async fn call_tool_returns_error_without_id(
         other => panic!("expected McpError, got: {other:?}"),
     }
 }
+
+/// Same for POST responses delivered as `text/event-stream`: an error without
+/// an id (or with `"id": null`) is the reply to the posted request and must be
+/// returned with the server's error code and message rather than dropped and
+/// replaced by a generic closed-stream error.
+#[rstest]
+#[case::null_id(
+    "data: {\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":\"rejected\"},\"id\":null}\n\n"
+)]
+#[case::missing_id(
+    "data: {\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":\"rejected\"}}\n\n"
+)]
+#[tokio::test]
+async fn call_tool_returns_sse_error_without_id(#[case] call_body: &'static str) {
+    let router = Router::new().route(
+        "/mcp",
+        post(move |body: Bytes| async move {
+            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let method = parsed.get("method").and_then(|m| m.as_str()).unwrap_or("");
+            if method == "initialize" {
+                let id = parsed.get("id").cloned().unwrap_or(serde_json::json!(1));
+                return (
+                    StatusCode::OK,
+                    [
+                        (http::header::CONTENT_TYPE, "application/json"),
+                        (
+                            http::HeaderName::from_static("mcp-session-id"),
+                            "test-session",
+                        ),
+                    ],
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mock", "version": "0.0.1" }
+                        }
+                    })
+                    .to_string(),
+                )
+                    .into_response();
+            }
+            if method == "notifications/initialized" {
+                return StatusCode::ACCEPTED.into_response();
+            }
+            (
+                StatusCode::OK,
+                [(http::header::CONTENT_TYPE, "text/event-stream")],
+                call_body,
+            )
+                .into_response()
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let url = format!("http://{addr}/mcp");
+
+    let transport = StreamableHttpClientTransport::from_uri(url);
+    let client = ().serve(transport).await.expect("initialize should succeed");
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call_tool(CallToolRequestParams::new("anything")),
+    )
+    .await
+    .expect("call_tool must return the server error on an SSE response without an id");
+
+    match result {
+        Err(ServiceError::McpError(error)) => {
+            assert_eq!(error.code.0, -32000);
+            assert_eq!(error.message, "rejected");
+        }
+        other => panic!("expected McpError, got: {other:?}"),
+    }
+}

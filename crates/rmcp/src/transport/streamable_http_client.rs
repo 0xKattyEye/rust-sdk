@@ -1010,6 +1010,16 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
             if let ServerJsonRpcMessage::Request(request) = &mut message {
                 request.request.extensions_mut().insert(origin.clone());
             }
+            // A server that rejects a request before reading its id omits the id or sends
+            // null. A request-scoped POST SSE stream corresponds to that outbound request,
+            // so attribute id-less errors to it just as the inline JSON response path does.
+            if let ServerJsonRpcMessage::Error(error) = &mut message
+                && error.id.is_none()
+                && close_on_response
+                && let InboundStreamOrigin::OutboundRequest(request_id) = &origin
+            {
+                error.id = Some(request_id.clone());
+            }
             let is_response = matches!(
                 message,
                 ServerJsonRpcMessage::Response(_) | ServerJsonRpcMessage::Error(_)
