@@ -123,10 +123,16 @@ impl<P: Serialize> Serialize for WithMeta<'_, P> {
         }
 
         // Extract _meta from the serialized params (if it's an object containing one)
-        let params_meta: Option<JsonObject> = rest_value
+        let params_meta: Option<JsonObject> = match rest_value
             .as_object_mut()
             .and_then(|obj| obj.remove("_meta"))
-            .and_then(|v| serde_json::from_value(v).ok());
+        {
+            Some(v) => Some(
+                serde_json::from_value(v)
+                    .map_err(|_| serde::ser::Error::custom("_meta must be an object"))?,
+            ),
+            None => None,
+        };
 
         // Merge: params-level _meta as base, extensions-level _meta overwrites on conflict
         let merged_meta = match (self._meta.as_deref(), params_meta) {
@@ -165,11 +171,27 @@ struct Proxy<'a, M, P> {
     params: WithMeta<'a, P>,
 }
 
+fn deserialize_optional_param<'de, 'a, D, P>(
+    deserializer: D,
+) -> Result<Option<WithMeta<'a, P>>, D::Error>
+where
+    'de: 'a,
+    D: serde::Deserializer<'de>,
+    P: Deserialize<'de>,
+{
+    WithMeta::deserialize(deserializer).map(Some)
+}
+
 #[derive(Serialize, Deserialize)]
+#[serde(bound(deserialize = "'de: 'a, M: Deserialize<'de>, P: Deserialize<'de>"))]
 struct ProxyOptionalParam<'a, M, P> {
     method: M,
     // JSON-RPC 2.0 allows `params` to be omitted, but not to be `null`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_param"
+    )]
     params: Option<WithMeta<'a, P>>,
 }
 
@@ -1017,6 +1039,98 @@ mod test {
         let req: CallToolRequest = serde_json::from_value(input.clone()).unwrap();
         let output = serde_json::to_value(&req).unwrap();
         assert_eq!(input, output);
+    }
+
+    #[test]
+    fn test_custom_messages_reject_non_object_meta_on_serialize() {
+        for bad_meta in [
+            serde_json::Value::Null,
+            json!("not-an-object"),
+            json!(42),
+            json!(true),
+            json!([1, 2, 3]),
+        ] {
+            let req = CustomRequest::new(
+                "custom/bad-meta",
+                Some(json!({ "foo": "bar", "_meta": bad_meta.clone() })),
+            );
+            let err = serde_json::to_value(&req).unwrap_err();
+            assert!(
+                err.to_string().contains("_meta must be an object"),
+                "CustomRequest with _meta={bad_meta}: unexpected error {err}"
+            );
+
+            let notification = CustomNotification::new(
+                "notifications/bad-meta",
+                Some(json!({ "foo": "bar", "_meta": bad_meta.clone() })),
+            );
+            let err = serde_json::to_value(&notification).unwrap_err();
+            assert!(
+                err.to_string().contains("_meta must be an object"),
+                "CustomNotification with _meta={bad_meta}: unexpected error {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_optional_param_messages_reject_null_params_on_deserialize() {
+        assert!(
+            serde_json::from_value::<CustomRequest>(json!({
+                "method": "custom/null-params",
+                "params": null
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<CustomNotification>(json!({
+                "method": "notifications/custom",
+                "params": null
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ListToolsRequest>(json!({
+                "method": "tools/list",
+                "params": null
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<PingRequest>(json!({
+                "method": "ping",
+                "params": null
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<InitializedNotification>(json!({
+                "method": "notifications/initialized",
+                "params": null
+            }))
+            .is_err()
+        );
+
+        // Omitting `params` remains valid for all of them.
+        assert!(
+            serde_json::from_value::<CustomRequest>(json!({ "method": "custom/no-params" }))
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<CustomNotification>(json!({
+                "method": "notifications/custom"
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<ListToolsRequest>(json!({ "method": "tools/list" })).is_ok()
+        );
+        assert!(serde_json::from_value::<PingRequest>(json!({ "method": "ping" })).is_ok());
+        assert!(
+            serde_json::from_value::<InitializedNotification>(json!({
+                "method": "notifications/initialized"
+            }))
+            .is_ok()
+        );
     }
 
     /// The float fields read through [`super::json_float`].
