@@ -349,6 +349,8 @@ async fn resource_claim_may_be_omitted_but_must_match_when_present() {
         (Some(json!("")), None, false),
         (Some(json!([])), None, false),
         (Some(Value::Null), None, false),
+        (None, Some(Value::Null), false),
+        (Some(json!(RESOURCE)), Some(Value::Null), false),
     ] {
         let mut claims = claims();
         claims.as_object_mut().unwrap().remove("resource");
@@ -373,6 +375,30 @@ async fn resource_claim_may_be_omitted_but_must_match_when_present() {
             ));
         }
     }
+}
+
+#[tokio::test]
+async fn id_jag_rejects_explicit_null_scope_or_refresh_token_and_inverted_timestamps() {
+    for key in ["scope", "refresh_token"] {
+        let mut response = jag(&claims());
+        response[key] = Value::Null;
+        let result = exchange(&MockHttp::new(200, response), "files.read").await;
+        assert!(
+            matches!(result, Err(EmaError::InvalidResponse { stage: Idp, .. })),
+            "expected IdP rejection for {key}: null, got {result:?}"
+        );
+    }
+
+    // `exp` in the future and `iat` within clock skew, yet `exp < iat`.
+    let mut inverted = claims();
+    let now = unix_time().unwrap();
+    inverted["iat"] = json!(now + 30);
+    inverted["exp"] = json!(now + 10);
+    let result = exchange(&MockHttp::new(200, jag(&inverted)), "files.read").await;
+    assert!(
+        matches!(result, Err(EmaError::InvalidResponse { stage: Idp, .. })),
+        "expected IdP rejection for exp < iat, got {result:?}"
+    );
 }
 
 #[tokio::test]
@@ -623,6 +649,25 @@ async fn bearer_responses_cannot_change_resource() {
                 })
             ));
         }
+    }
+}
+
+#[tokio::test]
+async fn bearer_response_rejects_explicit_null_resource_scope_and_refresh_token() {
+    for key in ["resource", "scope", "refresh_token"] {
+        let mut token = bearer();
+        token[key] = Value::Null;
+        let result = redeem(&MockHttp::new(200, token)).await;
+        assert!(
+            matches!(
+                result,
+                Err(EmaError::InvalidResponse {
+                    stage: ResourceServer,
+                    ..
+                })
+            ),
+            "expected ResourceServer rejection for {key}: null, got {result:?}"
+        );
     }
 }
 

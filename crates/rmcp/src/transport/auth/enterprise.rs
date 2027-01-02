@@ -626,13 +626,24 @@ struct IdJagClaims {
     authorization_details: Option<Vec<serde_json::Value>>,
 }
 
+/// Distinguishes an omitted field (`None` via `serde(default)`) from an explicit `null`,
+/// which is rejected.
+fn deserialize_present<'de, T: DeserializeOwned, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct IdJagResponse {
     access_token: String,
     issued_token_type: String,
     token_type: String,
+    #[serde(default, deserialize_with = "Resource::deserialize_present")]
     resource: Option<Resource>,
+    #[serde(default, deserialize_with = "deserialize_present")]
     scope: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
     refresh_token: Option<String>,
     authorization_details: Option<Vec<serde_json::Value>>,
 }
@@ -692,7 +703,7 @@ impl IdJagResponse {
             ));
         }
         let now = unix_time()?;
-        if claims.exp <= now || claims.iat > now.saturating_add(60) {
+        if claims.exp <= now || claims.exp < claims.iat || claims.iat > now.saturating_add(60) {
             return Err(invalid("expired or future-issued ID-JAG"));
         }
         // Without a resource claim, the ID-JAG is bound to the resource AS by `aud` alone.
@@ -754,8 +765,11 @@ struct ResourceTokenResponse {
     access_token: String,
     token_type: String,
     expires_in: Option<u64>,
+    #[serde(default, deserialize_with = "Resource::deserialize_present")]
     resource: Option<Resource>,
+    #[serde(default, deserialize_with = "deserialize_present")]
     scope: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
     refresh_token: Option<String>,
     authorization_details: Option<Vec<serde_json::Value>>,
 }
