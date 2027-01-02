@@ -68,14 +68,306 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use hmac::{Hmac, KeyInit, Mac};
+use base64::{DecodeSliceError, Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::Hmac;
+#[cfg(test)]
+use hmac::{KeyInit, Mac};
 use serde::{Serialize, de::DeserializeOwned};
-use sha2::Sha256;
+use sha2::{Sha256, block_api::compress256};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// SHA-256 initial hash values (FIPS 180-4 §5.3.3).
+const SHA256_IV: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+/// HMAC-SHA256 tag length in bytes.
+const TAG_LEN: usize = 32;
+
+/// Unpadded base64url length of a 32-byte HMAC-SHA256 tag (`ceil(32 / 3) * 4 = 43`).
+const ENCODED_TAG_LEN: usize = 43;
+
+/// Stack buffer size for `decode_slice` of `tag_b64`: `ceil(43 / 4) * 3 = 33`.
+const TAG_DECODE_BUF_LEN: usize = 33;
+
+/// Stack buffer size for `decode_slice` of `kid_b64`: `ceil(340 / 4) * 3 + 3 = 258`.
+const KID_DECODE_BUF_LEN: usize = 258;
+
+/// Precomputed HMAC-SHA256 ipad/opad chaining states (after compressing the
+/// initial key block and any fixed protocol prefix). Stored as raw words so
+/// `Drop` wipes all key-derived state via `Zeroize` in safe Rust without
+/// requiring extra crate features.
+struct PreparedHmac {
+    ipad: Sha256State,
+    opad_state: [u32; 8],
+}
+
+impl Drop for PreparedHmac {
+    fn drop(&mut self) {
+        self.ipad.wipe();
+        self.opad_state.zeroize();
+    }
+}
+
+impl Clone for PreparedHmac {
+    fn clone(&self) -> Self {
+        Self {
+            ipad: self.ipad.clone(),
+            opad_state: self.opad_state,
+        }
+    }
+}
+
+impl PreparedHmac {
+    fn from_key(key: &[u8]) -> Self {
+        let mut key_block = [0u8; 64];
+        if key.len() > 64 {
+            let mut hashed = Self::sha256_oneshot(key);
+            key_block[..32].copy_from_slice(&hashed);
+            hashed.zeroize();
+        } else {
+            key_block[..key.len()].copy_from_slice(key);
+        }
+
+        let mut ipad_block = [0u8; 64];
+        let mut opad_block = [0u8; 64];
+        for i in 0..64 {
+            ipad_block[i] = key_block[i] ^ 0x36;
+            opad_block[i] = key_block[i] ^ 0x5c;
+        }
+        key_block.zeroize();
+
+        let mut ipad_state = SHA256_IV;
+        compress256(&mut ipad_state, &[ipad_block]);
+        ipad_block.zeroize();
+
+        let mut opad_state = SHA256_IV;
+        compress256(&mut opad_state, &[opad_block]);
+        opad_block.zeroize();
+
+        Self {
+            ipad: Sha256State {
+                state: ipad_state,
+                block: [0u8; 64],
+                buf_len: 0,
+                total_bytes: 64,
+            },
+            opad_state,
+        }
+    }
+
+    fn from_key_with_domain(key: &[u8], domain: &[u8]) -> Self {
+        let mut prepared = Self::from_key(key);
+        prepared.ipad.update(domain);
+        prepared
+    }
+
+    fn from_key_with_domain_v2(key: &[u8], kid: &[u8]) -> Self {
+        let mut prepared = Self::from_key(key);
+        prepared.ipad.update(DOMAIN_V2);
+        prepared.ipad.update(&(kid.len() as u64).to_be_bytes());
+        prepared.ipad.update(kid);
+        prepared
+    }
+
+    #[inline(always)]
+    fn start_inner(&self) -> Sha256State {
+        self.ipad.clone()
+    }
+
+    #[inline]
+    fn finalize_inner(&self, mut inner: Sha256State) -> [u8; TAG_LEN] {
+        let mut inner_hash = inner.finalize();
+        inner.state.zeroize();
+        let mut outer_state = self.opad_state;
+        let mut outer_block = [0u8; 64];
+        outer_block[..TAG_LEN].copy_from_slice(&inner_hash);
+        inner_hash.zeroize();
+        outer_block[TAG_LEN] = 0x80;
+        // Total outer message length is 64 (opad) + 32 (inner_hash) = 96 bytes = 768 bits.
+        outer_block[56..64].copy_from_slice(&768u64.to_be_bytes());
+        compress256(&mut outer_state, &[outer_block]);
+        outer_block[..TAG_LEN].zeroize();
+        let mut out = [0u8; TAG_LEN];
+        for (i, word) in outer_state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        outer_state.zeroize();
+        out
+    }
+
+    fn sha256_oneshot(data: &[u8]) -> [u8; 32] {
+        let mut state = Sha256State {
+            state: SHA256_IV,
+            block: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        };
+        state.update(data);
+        let out = state.finalize();
+        state.state.zeroize();
+        out
+    }
+
+    #[inline]
+    fn mac_rs1(&self, associated_data: &[u8], body: &[&[u8]]) -> [u8; TAG_LEN] {
+        let mut inner = self.start_inner();
+        inner.update(&(associated_data.len() as u64).to_be_bytes());
+        inner.update(associated_data);
+        for chunk in body {
+            inner.update(chunk);
+        }
+        self.finalize_inner(inner)
+    }
+
+    #[inline]
+    fn mac_rs2(&self, associated_data: &[u8], body: &[&[u8]]) -> [u8; TAG_LEN] {
+        let mut inner = self.start_inner();
+        inner.update(&(associated_data.len() as u64).to_be_bytes());
+        inner.update(associated_data);
+        for chunk in body {
+            inner.update(chunk);
+        }
+        self.finalize_inner(inner)
+    }
+
+    #[inline]
+    fn verify_rs1(&self, associated_data: &[u8], body: &[&[u8]], tag: &[u8]) -> bool {
+        let computed = self.mac_rs1(associated_data, body);
+        constant_time_eq_32(&computed, tag)
+    }
+
+    #[inline]
+    fn verify_rs2(&self, associated_data: &[u8], body: &[&[u8]], tag: &[u8]) -> bool {
+        let computed = self.mac_rs2(associated_data, body);
+        constant_time_eq_32(&computed, tag)
+    }
+}
+
+/// Constant-time 32-byte tag equality via `hmac::digest::CtOutput`.
+#[inline]
+fn constant_time_eq_32(computed: &[u8; TAG_LEN], candidate: &[u8]) -> bool {
+    let Ok(candidate_arr): Result<[u8; TAG_LEN], _> = candidate.try_into() else {
+        return false;
+    };
+    let expected = hmac::digest::CtOutput::<HmacSha256>::new((*computed).into());
+    let actual = hmac::digest::CtOutput::<HmacSha256>::new(candidate_arr.into());
+    expected == actual
+}
+
+/// Lightweight single-pass SHA-256 state that compresses full 64-byte chunks
+/// directly with `sha2::block_api::compress256` (using runtime SHA-NI when
+/// available) and avoids intermediate heap allocations.
+struct Sha256State {
+    state: [u32; 8],
+    block: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Clone for Sha256State {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state,
+            block: self.block,
+            buf_len: self.buf_len,
+            total_bytes: self.total_bytes,
+        }
+    }
+}
+
+impl Sha256State {
+    #[inline]
+    fn wipe(&mut self) {
+        self.state.zeroize();
+        self.block.zeroize();
+        self.buf_len = 0;
+        self.total_bytes = 0;
+    }
+
+    #[inline]
+    fn update(&mut self, mut data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.block[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len < 64 {
+                return;
+            }
+            compress256(&mut self.state, &[self.block]);
+            self.total_bytes += 64;
+            self.buf_len = 0;
+        }
+
+        if data.len() >= 64 {
+            let (blocks, rem) = data.as_chunks::<64>();
+            compress256(&mut self.state, blocks);
+            self.total_bytes += (blocks.len() as u64) * 64;
+            data = rem;
+        }
+
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    #[inline]
+    fn finalize(&mut self) -> [u8; 32] {
+        let bit_len = (self.total_bytes + self.buf_len as u64) * 8;
+        self.block[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.block[self.buf_len..64].fill(0);
+            compress256(&mut self.state, &[self.block]);
+            self.block[..56].fill(0);
+        } else {
+            self.block[self.buf_len..56].fill(0);
+        }
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        compress256(&mut self.state, &[self.block]);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+#[derive(Clone)]
+struct Rs1FallbackKey {
+    kid: String,
+    mac: PreparedHmac,
+}
+
+#[derive(Clone)]
+struct ActiveRingKey {
+    kid: String,
+    kid_b64: String,
+    mac_v2: PreparedHmac,
+}
+
+#[derive(Clone)]
+enum RingSealMode {
+    Rs1 { kid: String, mac: PreparedHmac },
+    Rs2(ActiveRingKey),
+}
 
 const VERSION_V1: &str = "rs1";
 
@@ -235,19 +527,19 @@ pub struct RequestStateCodec {
 }
 
 #[derive(Clone)]
-enum Keys {
-    Single(Zeroizing<Vec<u8>>),
-    Ring {
-        keys: HashMap<String, Zeroizing<Vec<u8>>>,
-        seal_mode: SealMode,
-        rs1_fallbacks: Vec<String>,
-    },
+struct RingKeyEntry {
+    mac_v2: PreparedHmac,
+    mac_v1: PreparedHmac,
 }
 
-#[derive(Clone, Debug)]
-enum SealMode {
-    Rs1 { key_id: String },
-    Rs2 { key_id: String },
+#[derive(Clone)]
+enum Keys {
+    Single(PreparedHmac),
+    Ring {
+        keys: HashMap<String, RingKeyEntry>,
+        seal_mode: RingSealMode,
+        rs1_fallbacks: Vec<Rs1FallbackKey>,
+    },
 }
 
 impl std::fmt::Debug for RequestStateCodec {
@@ -263,14 +555,33 @@ impl std::fmt::Debug for RequestStateCodec {
                 keys,
                 seal_mode,
                 rs1_fallbacks,
-            } => f
-                .debug_struct("RequestStateCodec")
-                .field("mode", &"ring")
-                .field("key_count", &keys.len())
-                .field("keys", &"<redacted>")
-                .field("seal_mode", seal_mode)
-                .field("rs1_fallbacks", rs1_fallbacks)
-                .finish(),
+            } => {
+                let mut ds = f.debug_struct("RequestStateCodec");
+                ds.field("mode", &"ring")
+                    .field("key_count", &keys.len())
+                    .field("keys", &"<redacted>");
+                match seal_mode {
+                    RingSealMode::Rs1 { kid, .. } => {
+                        ds.field("seal_mode", &format_args!("Rs1 {{ key_id: {kid:?} }}"));
+                    }
+                    RingSealMode::Rs2(active) => {
+                        ds.field(
+                            "seal_mode",
+                            &format_args!("Rs2 {{ key_id: {:?} }}", active.kid),
+                        );
+                    }
+                }
+                struct FallbackIds<'a>(&'a [Rs1FallbackKey]);
+                impl std::fmt::Debug for FallbackIds<'_> {
+                    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.debug_list()
+                            .entries(self.0.iter().map(|entry| &entry.kid))
+                            .finish()
+                    }
+                }
+                ds.field("rs1_fallbacks", &FallbackIds(rs1_fallbacks))
+                    .finish()
+            }
         }
     }
 }
@@ -294,8 +605,9 @@ impl RequestStateCodec {
     /// Prefer [`try_new`](Self::try_new) unless the key length has already been
     /// validated.
     pub fn new_unchecked(key: impl Into<Vec<u8>>) -> Self {
+        let key = Zeroizing::new(key.into());
         Self {
-            keys: Keys::Single(Zeroizing::new(key.into())),
+            keys: Keys::Single(PreparedHmac::from_key_with_domain(&key, DOMAIN_V1)),
         }
     }
 
@@ -309,7 +621,7 @@ impl RequestStateCodec {
         let key = Zeroizing::new(key.into());
         Self::validate_key_length(&key)?;
         Ok(Self {
-            keys: Keys::Single(key),
+            keys: Keys::Single(PreparedHmac::from_key_with_domain(&key, DOMAIN_V1)),
         })
     }
 
@@ -340,9 +652,11 @@ impl RequestStateCodec {
             let key = Zeroizing::new(key.into());
             Self::validate_config_kid(&kid)?;
             Self::validate_key_length(&key)?;
+            let mac_v2 = PreparedHmac::from_key_with_domain_v2(&key, kid.as_bytes());
+            let mac_v1 = PreparedHmac::from_key_with_domain(&key, DOMAIN_V1);
             match ring.entry(kid) {
                 Entry::Vacant(entry) => {
-                    entry.insert(key);
+                    entry.insert(RingKeyEntry { mac_v2, mac_v1 });
                 }
                 Entry::Occupied(_) => {
                     return Err(RequestStateError::InvalidKeyring("duplicate key id"));
@@ -358,16 +672,21 @@ impl RequestStateCodec {
 
         let active_kid = active_kid.into();
         Self::validate_config_kid(&active_kid)?;
-        if !ring.contains_key(&active_kid) {
-            return Err(RequestStateError::InvalidKeyring(
+        let active_entry = ring
+            .get(&active_kid)
+            .ok_or(RequestStateError::InvalidKeyring(
                 "active key id is not present in the keyring",
-            ));
-        }
+            ))?;
+        let active_key = ActiveRingKey {
+            kid_b64: URL_SAFE_NO_PAD.encode(active_kid.as_bytes()),
+            mac_v2: active_entry.mac_v2.clone(),
+            kid: active_kid,
+        };
 
         Ok(Self {
             keys: Keys::Ring {
                 keys: ring,
-                seal_mode: SealMode::Rs2 { key_id: active_kid },
+                seal_mode: RingSealMode::Rs2(active_key),
                 rs1_fallbacks: Vec::new(),
             },
         })
@@ -391,19 +710,22 @@ impl RequestStateCodec {
                 seal_mode,
                 rs1_fallbacks,
             } => {
-                if !keys.contains_key(kid) {
-                    return Err(RequestStateError::InvalidKeyring(
-                        "rs1 signing key id is not present in the keyring",
-                    ));
-                }
+                let entry = keys.get(kid).ok_or(RequestStateError::InvalidKeyring(
+                    "rs1 signing key id is not present in the keyring",
+                ))?;
 
-                let kid = kid.to_owned();
-                *seal_mode = SealMode::Rs1 {
-                    key_id: kid.clone(),
-                };
-                if !rs1_fallbacks.iter().any(|existing| existing == &kid) {
-                    rs1_fallbacks.push(kid);
+                let mac = entry.mac_v1.clone();
+                let kid_owned = kid.to_owned();
+                if !rs1_fallbacks.iter().any(|existing| existing.kid == kid) {
+                    rs1_fallbacks.push(Rs1FallbackKey {
+                        kid: kid_owned.clone(),
+                        mac: mac.clone(),
+                    });
                 }
+                *seal_mode = RingSealMode::Rs1 {
+                    kid: kid_owned,
+                    mac,
+                };
                 Ok(self)
             }
         }
@@ -428,13 +750,14 @@ impl RequestStateCodec {
                 rs1_fallbacks,
                 ..
             } => {
-                if !keys.contains_key(kid) {
-                    return Err(RequestStateError::InvalidKeyring(
-                        "rs1 fallback key id is not present in the keyring",
-                    ));
-                }
-                if !rs1_fallbacks.iter().any(|existing| existing == kid) {
-                    rs1_fallbacks.push(kid.to_owned());
+                let entry = keys.get(kid).ok_or(RequestStateError::InvalidKeyring(
+                    "rs1 fallback key id is not present in the keyring",
+                ))?;
+                if !rs1_fallbacks.iter().any(|existing| existing.kid == kid) {
+                    rs1_fallbacks.push(Rs1FallbackKey {
+                        kid: kid.to_owned(),
+                        mac: entry.mac_v1.clone(),
+                    });
                 }
                 Ok(self)
             }
@@ -542,27 +865,32 @@ impl RequestStateCodec {
             Some(ttl) => now_ms.saturating_add(ttl.as_millis().min(i64::MAX as u128) as i64),
             None => 0,
         };
-
-        // body = big-endian expiry (0 = none) followed by the caller payload.
-        let mut body = Vec::with_capacity(EXPIRY_LEN + payload.len());
-        body.extend_from_slice(&expiry.to_be_bytes());
-        body.extend_from_slice(payload);
+        let expiry_bytes = expiry.to_be_bytes();
+        let body_len = EXPIRY_LEN + payload.len();
 
         match &self.keys {
-            Keys::Single(key) => Self::seal_rs1(key, options.associated_data, &body),
-            Keys::Ring {
-                keys, seal_mode, ..
-            } => match seal_mode {
-                SealMode::Rs1 { key_id } => Self::seal_rs1(
-                    keys.get(key_id).expect("validated rs1 signing key"),
+            Keys::Single(mac) => Self::seal_rs1(
+                mac,
+                options.associated_data,
+                &expiry_bytes,
+                payload,
+                body_len,
+            ),
+            Keys::Ring { seal_mode, .. } => match seal_mode {
+                RingSealMode::Rs1 { mac, .. } => Self::seal_rs1(
+                    mac,
                     options.associated_data,
-                    &body,
+                    &expiry_bytes,
+                    payload,
+                    body_len,
                 ),
-                SealMode::Rs2 { key_id } => Self::seal_rs2(
-                    key_id,
-                    keys.get(key_id).expect("validated rs2 signing key"),
+                RingSealMode::Rs2(active) => Self::seal_rs2(
+                    &active.kid_b64,
+                    &active.mac_v2,
                     options.associated_data,
-                    &body,
+                    &expiry_bytes,
+                    payload,
+                    body_len,
                 ),
             },
         }
@@ -574,47 +902,103 @@ impl RequestStateCodec {
         associated_data: &[u8],
         now_ms: i64,
     ) -> Result<Vec<u8>, RequestStateError> {
-        match sealed.split('.').next() {
-            Some(VERSION_V1) => self.open_rs1_at(sealed, associated_data, now_ms),
-            Some(VERSION_V2) => self.open_rs2_at(sealed, associated_data, now_ms),
+        match sealed.split_once('.') {
+            Some((VERSION_V1, _)) => self.open_rs1_at(sealed, associated_data, now_ms),
+            Some((VERSION_V2, _)) => self.open_rs2_at(sealed, associated_data, now_ms),
             _ => Err(RequestStateError::MalformedFormat),
         }
     }
 
-    fn seal_rs1(key: &[u8], associated_data: &[u8], body: &[u8]) -> String {
-        let tag = Self::mac_v1(key, associated_data, body)
-            .finalize()
-            .into_bytes();
-        let mut out = String::with_capacity(
-            VERSION_V1.len() + 2 + Self::b64_len(body.len()) + Self::b64_len(tag.len()),
-        );
-        out.push_str(VERSION_V1);
-        out.push('.');
-        URL_SAFE_NO_PAD.encode_string(body, &mut out);
-        out.push('.');
-        URL_SAFE_NO_PAD.encode_string(tag.as_slice(), &mut out);
-        out
+    #[inline]
+    fn seal_rs1(
+        mac: &PreparedHmac,
+        associated_data: &[u8],
+        expiry_bytes: &[u8; EXPIRY_LEN],
+        payload: &[u8],
+        body_len: usize,
+    ) -> String {
+        let tag = if payload.is_empty() {
+            mac.mac_rs1(associated_data, &[expiry_bytes])
+        } else {
+            let bridge = [expiry_bytes[6], expiry_bytes[7], payload[0]];
+            mac.mac_rs1(
+                associated_data,
+                &[&expiry_bytes[..6], &bridge, &payload[1..]],
+            )
+        };
+
+        let total_len = VERSION_V1.len() + 2 + b64_encoded_len(body_len) + ENCODED_TAG_LEN;
+        let mut out = vec![0u8; total_len];
+        out[..3].copy_from_slice(b"rs1");
+        out[3] = b'.';
+        let pos = Self::encode_body_into(expiry_bytes, payload, &mut out, 4);
+        out[pos] = b'.';
+        encode_b64_exact(&tag, &mut out[pos + 1..]);
+        String::from_utf8(out).expect("base64url output is valid ASCII")
     }
 
-    fn seal_rs2(kid: &str, key: &[u8], associated_data: &[u8], body: &[u8]) -> String {
-        let tag = Self::mac_v2(key, kid.as_bytes(), associated_data, body)
-            .finalize()
-            .into_bytes();
-        let mut out = String::with_capacity(
-            VERSION_V2.len()
-                + 3
-                + Self::b64_len(kid.len())
-                + Self::b64_len(body.len())
-                + Self::b64_len(tag.len()),
-        );
-        out.push_str(VERSION_V2);
-        out.push('.');
-        URL_SAFE_NO_PAD.encode_string(kid.as_bytes(), &mut out);
-        out.push('.');
-        URL_SAFE_NO_PAD.encode_string(body, &mut out);
-        out.push('.');
-        URL_SAFE_NO_PAD.encode_string(tag.as_slice(), &mut out);
-        out
+    #[inline]
+    fn seal_rs2(
+        kid_b64: &str,
+        mac: &PreparedHmac,
+        associated_data: &[u8],
+        expiry_bytes: &[u8; EXPIRY_LEN],
+        payload: &[u8],
+        body_len: usize,
+    ) -> String {
+        let tag = if payload.is_empty() {
+            mac.mac_rs2(associated_data, &[expiry_bytes])
+        } else {
+            let bridge = [expiry_bytes[6], expiry_bytes[7], payload[0]];
+            mac.mac_rs2(
+                associated_data,
+                &[&expiry_bytes[..6], &bridge, &payload[1..]],
+            )
+        };
+
+        let prefix_len = VERSION_V2.len() + 2 + kid_b64.len();
+        let total_len = prefix_len + 1 + b64_encoded_len(body_len) + ENCODED_TAG_LEN;
+        let mut out = vec![0u8; total_len];
+        out[..3].copy_from_slice(b"rs2");
+        out[3] = b'.';
+        out[4..4 + kid_b64.len()].copy_from_slice(kid_b64.as_bytes());
+        out[4 + kid_b64.len()] = b'.';
+        let pos = Self::encode_body_into(expiry_bytes, payload, &mut out, prefix_len);
+        out[pos] = b'.';
+        encode_b64_exact(&tag, &mut out[pos + 1..]);
+        String::from_utf8(out).expect("base64url output is valid ASCII")
+    }
+
+    /// Encodes `expiry_bytes || payload` directly into `out[start..]` without
+    /// allocating an intermediate `body` buffer, returning the end offset.
+    /// Because `EXPIRY_LEN == 8 == 6 + 2`, the first 6 bytes align on a 3-byte
+    /// base64 quantum and the remaining 2 bytes combine cleanly with the first
+    /// payload byte.
+    #[inline]
+    fn encode_body_into(
+        expiry_bytes: &[u8; EXPIRY_LEN],
+        payload: &[u8],
+        out: &mut [u8],
+        start: usize,
+    ) -> usize {
+        let mut pos = start;
+        encode_b64_exact(&expiry_bytes[..6], &mut out[pos..pos + 8]);
+        pos += 8;
+        if payload.is_empty() {
+            encode_b64_exact(&expiry_bytes[6..8], &mut out[pos..pos + 3]);
+            pos += 3;
+        } else {
+            let bridge = [expiry_bytes[6], expiry_bytes[7], payload[0]];
+            encode_b64_exact(&bridge, &mut out[pos..pos + 4]);
+            pos += 4;
+            let rest = &payload[1..];
+            if !rest.is_empty() {
+                let rest_b64_len = b64_encoded_len(rest.len());
+                encode_b64_exact(rest, &mut out[pos..pos + rest_b64_len]);
+                pos += rest_b64_len;
+            }
+        }
+        pos
     }
 
     fn open_rs1_at(
@@ -623,54 +1007,33 @@ impl RequestStateCodec {
         associated_data: &[u8],
         now_ms: i64,
     ) -> Result<Vec<u8>, RequestStateError> {
-        let mut parts = sealed.split('.');
-        let version = parts.next().ok_or(RequestStateError::MalformedFormat)?;
-        let body_b64 = parts.next().ok_or(RequestStateError::MalformedFormat)?;
-        let tag_b64 = parts.next().ok_or(RequestStateError::MalformedFormat)?;
-        if parts.next().is_some() || version != VERSION_V1 {
+        let Some((body_b64, tag_b64)) = split_rs1(sealed) else {
             return Err(RequestStateError::MalformedFormat);
-        }
+        };
 
-        if matches!(
-            &self.keys,
-            Keys::Ring { rs1_fallbacks, .. } if rs1_fallbacks.is_empty()
-        ) {
-            return Err(RequestStateError::UnknownKeyId);
-        }
-
-        let body = URL_SAFE_NO_PAD
-            .decode(body_b64)
-            .map_err(|_| RequestStateError::InvalidEncoding)?;
-        let tag = URL_SAFE_NO_PAD
-            .decode(tag_b64)
-            .map_err(|_| RequestStateError::InvalidEncoding)?;
-
-        // Authentication must not short-circuit based on tag bytes.
         match &self.keys {
-            Keys::Single(key) => Self::mac_v1(key, associated_data, &body)
-                .verify_slice(&tag)
-                .map_err(|_| RequestStateError::IntegrityCheckFailed)?,
-            Keys::Ring {
-                keys,
-                rs1_fallbacks,
-                ..
-            } => {
+            Keys::Single(_) => {}
+            Keys::Ring { rs1_fallbacks, .. } if rs1_fallbacks.is_empty() => {
+                return Err(RequestStateError::UnknownKeyId);
+            }
+            Keys::Ring { .. } => {}
+        }
+
+        let tag = decode_tag(tag_b64)?;
+        let (expiry, payload) = decode_body_zero_copy(body_b64, |chunks| match &self.keys {
+            Keys::Single(mac) => mac.verify_rs1(associated_data, chunks, &tag),
+            Keys::Ring { rs1_fallbacks, .. } => {
                 // Try every fallback so timing does not identify the matching key.
                 let mut verified = false;
-                for kid in rs1_fallbacks {
-                    let key = keys.get(kid).expect("validated rs1 fallback key");
-                    let matches = Self::mac_v1(key, associated_data, &body)
-                        .verify_slice(&tag)
-                        .is_ok();
-                    verified |= matches;
+                for entry in rs1_fallbacks {
+                    verified |= entry.mac.verify_rs1(associated_data, chunks, &tag);
                 }
-                if !verified {
-                    return Err(RequestStateError::IntegrityCheckFailed);
-                }
+                verified
             }
-        }
+        })?;
 
-        Self::open_authenticated_body(body, now_ms)
+        check_expiry(expiry, now_ms)?;
+        Ok(payload)
     }
 
     fn open_rs2_at(
@@ -679,59 +1042,45 @@ impl RequestStateCodec {
         associated_data: &[u8],
         now_ms: i64,
     ) -> Result<Vec<u8>, RequestStateError> {
-        let mut parts = sealed.split('.');
-        let version = parts.next().ok_or(RequestStateError::MalformedFormat)?;
-        let kid_b64 = parts.next().ok_or(RequestStateError::MalformedFormat)?;
-        let body_b64 = parts.next().ok_or(RequestStateError::MalformedFormat)?;
-        let tag_b64 = parts.next().ok_or(RequestStateError::MalformedFormat)?;
-        if parts.next().is_some() || version != VERSION_V2 {
+        let Some((kid_b64, body_b64, tag_b64)) = split_rs2(sealed) else {
             return Err(RequestStateError::MalformedFormat);
-        }
-
-        if kid_b64.len() > MAX_ENCODED_KID_LEN {
-            return Err(RequestStateError::InvalidKeyId);
-        }
-        let kid = URL_SAFE_NO_PAD
-            .decode(kid_b64)
-            .map_err(|_| RequestStateError::InvalidEncoding)?;
-        if kid.is_empty() || kid.len() > MAX_KID_LEN {
-            return Err(RequestStateError::InvalidKeyId);
-        }
-        let kid = String::from_utf8(kid).map_err(|_| RequestStateError::InvalidKeyId)?;
-
-        let key = match &self.keys {
-            Keys::Single(_) => return Err(RequestStateError::UnknownKeyId),
-            Keys::Ring { keys, .. } => keys.get(&kid).ok_or(RequestStateError::UnknownKeyId)?,
         };
 
-        let body = URL_SAFE_NO_PAD
-            .decode(body_b64)
-            .map_err(|_| RequestStateError::InvalidEncoding)?;
-        let tag = URL_SAFE_NO_PAD
-            .decode(tag_b64)
-            .map_err(|_| RequestStateError::InvalidEncoding)?;
+        let mac = match &self.keys {
+            Keys::Single(_) => return Err(RequestStateError::UnknownKeyId),
+            Keys::Ring {
+                keys, seal_mode, ..
+            } => {
+                if let RingSealMode::Rs2(active) = seal_mode
+                    && kid_b64 == active.kid_b64
+                {
+                    &active.mac_v2
+                } else {
+                    if kid_b64.len() > MAX_ENCODED_KID_LEN {
+                        return Err(RequestStateError::InvalidKeyId);
+                    }
+                    let mut kid_buf = [0u8; KID_DECODE_BUF_LEN];
+                    let kid_len = decode_slice_exact(kid_b64, &mut kid_buf)?;
+                    if kid_len == 0 || kid_len > MAX_KID_LEN {
+                        return Err(RequestStateError::InvalidKeyId);
+                    }
+                    let kid = std::str::from_utf8(&kid_buf[..kid_len])
+                        .map_err(|_| RequestStateError::InvalidKeyId)?;
+                    &keys.get(kid).ok_or(RequestStateError::UnknownKeyId)?.mac_v2
+                }
+            }
+        };
 
-        // Authentication must not short-circuit based on tag bytes.
-        Self::mac_v2(key, kid.as_bytes(), associated_data, &body)
-            .verify_slice(&tag)
-            .map_err(|_| RequestStateError::IntegrityCheckFailed)?;
+        let tag = decode_tag(tag_b64)?;
+        let (expiry, payload) = decode_body_zero_copy(body_b64, |chunks| {
+            mac.verify_rs2(associated_data, chunks, &tag)
+        })?;
 
-        Self::open_authenticated_body(body, now_ms)
+        check_expiry(expiry, now_ms)?;
+        Ok(payload)
     }
 
-    fn open_authenticated_body(body: Vec<u8>, now_ms: i64) -> Result<Vec<u8>, RequestStateError> {
-        // The body is now authenticated, so its framing can be trusted.
-        if body.len() < EXPIRY_LEN {
-            return Err(RequestStateError::MalformedFormat);
-        }
-        let expiry = i64::from_be_bytes(body[..EXPIRY_LEN].try_into().expect("checked length"));
-        if expiry != 0 && now_ms > expiry {
-            return Err(RequestStateError::Expired);
-        }
-
-        Ok(body[EXPIRY_LEN..].to_vec())
-    }
-
+    #[cfg(test)]
     fn mac_v1(key: &[u8], associated_data: &[u8], body: &[u8]) -> HmacSha256 {
         let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
         mac.update(DOMAIN_V1);
@@ -741,6 +1090,7 @@ impl RequestStateCodec {
         mac
     }
 
+    #[cfg(test)]
     fn mac_v2(key: &[u8], kid: &[u8], associated_data: &[u8], body: &[u8]) -> HmacSha256 {
         let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
         mac.update(DOMAIN_V2);
@@ -776,14 +1126,192 @@ impl RequestStateCodec {
         Ok(())
     }
 
-    // Base64url without padding encodes at most three bytes as four characters.
-    fn b64_len(len: usize) -> usize {
-        len.div_ceil(3) * 4
-    }
-
     fn now_ms() -> i64 {
         crate::time::now_unix_millis()
     }
+}
+
+#[inline]
+fn b64_encoded_len(len: usize) -> usize {
+    (len / 3) * 4
+        + match len % 3 {
+            0 => 0,
+            1 => 2,
+            _ => 3,
+        }
+}
+
+#[inline]
+fn split_rs1(sealed: &str) -> Option<(&str, &str)> {
+    let rest = sealed.strip_prefix(VERSION_V1)?.strip_prefix('.')?;
+    let (body_b64, tag_b64) = rest.split_once('.')?;
+    if tag_b64.contains('.') {
+        return None;
+    }
+    Some((body_b64, tag_b64))
+}
+
+#[inline]
+fn split_rs2(sealed: &str) -> Option<(&str, &str, &str)> {
+    let rest = sealed.strip_prefix(VERSION_V2)?.strip_prefix('.')?;
+    let (kid_b64, rest) = rest.split_once('.')?;
+    let (body_b64, tag_b64) = rest.split_once('.')?;
+    if tag_b64.contains('.') {
+        return None;
+    }
+    Some((kid_b64, body_b64, tag_b64))
+}
+
+#[inline]
+fn decode_slice_exact(input: &str, out: &mut [u8]) -> Result<usize, RequestStateError> {
+    if input.len() % 4 == 1 {
+        return Err(RequestStateError::InvalidEncoding);
+    }
+    URL_SAFE_NO_PAD
+        .decode_slice(input, out)
+        .map_err(|err| match err {
+            DecodeSliceError::DecodeError(_) => RequestStateError::InvalidEncoding,
+            DecodeSliceError::OutputSliceTooSmall => RequestStateError::MalformedFormat,
+        })
+}
+
+#[inline]
+fn decode_tag(tag_b64: &str) -> Result<[u8; TAG_LEN], RequestStateError> {
+    let mut buf = [0u8; TAG_DECODE_BUF_LEN];
+    match URL_SAFE_NO_PAD.decode_slice(tag_b64, &mut buf) {
+        Ok(TAG_LEN) => {
+            let mut tag = [0u8; TAG_LEN];
+            tag.copy_from_slice(&buf[..TAG_LEN]);
+            Ok(tag)
+        }
+        Ok(_) => Err(RequestStateError::IntegrityCheckFailed),
+        Err(DecodeSliceError::DecodeError(_)) => Err(RequestStateError::InvalidEncoding),
+        Err(DecodeSliceError::OutputSliceTooSmall) => {
+            // Preserve exact error precedence for oversized invalid base64.
+            URL_SAFE_NO_PAD
+                .decode(tag_b64)
+                .map_err(|_| RequestStateError::InvalidEncoding)?;
+            Err(RequestStateError::IntegrityCheckFailed)
+        }
+    }
+}
+
+#[inline]
+fn encode_b64_exact(input: &[u8], out: &mut [u8]) {
+    let written = URL_SAFE_NO_PAD
+        .encode_slice(input, out)
+        .expect("output slice is sized to exact base64url length");
+    debug_assert_eq!(written, b64_encoded_len(input.len()));
+}
+
+#[inline]
+fn b64_decoded_len(len: usize) -> usize {
+    (len / 4) * 3
+        + match len % 4 {
+            0 => 0,
+            2 => 1,
+            3 => 2,
+            _ => 0,
+        }
+}
+
+/// Decodes `body_b64 = expiry(8B) || payload` directly into a single exact-size
+/// payload `Vec<u8>` (no second allocation or `memmove`), verifies the HMAC over
+/// the logical `expiry || payload` bytes, and returns `(expiry, payload)`.
+#[inline]
+fn decode_body_zero_copy(
+    body_b64: &str,
+    verify: impl FnOnce(&[&[u8]]) -> bool,
+) -> Result<(i64, Vec<u8>), RequestStateError> {
+    if body_b64.len() % 4 == 1 {
+        return Err(RequestStateError::InvalidEncoding);
+    }
+    let body_len = b64_decoded_len(body_b64.len());
+
+    if body_len < EXPIRY_LEN {
+        let mut short_buf = [0u8; 12];
+        let written = decode_slice_exact(body_b64, &mut short_buf)?;
+        if !verify(&[&short_buf[..written]]) {
+            return Err(RequestStateError::IntegrityCheckFailed);
+        }
+        return Err(RequestStateError::MalformedFormat);
+    }
+
+    let payload_len = body_len - EXPIRY_LEN;
+    let mut head_buf = [0u8; 9];
+    let head_written = decode_slice_exact(&body_b64[..8], &mut head_buf)?;
+    debug_assert_eq!(head_written, 6);
+
+    let mut expiry = [0u8; EXPIRY_LEN];
+    expiry[..6].copy_from_slice(&head_buf[..6]);
+
+    if payload_len == 0 {
+        // `body_b64[8..]` has 11 chars; `decoded_len_estimate(11) == 6`.
+        let mut tail_buf = [0u8; 6];
+        let tail_written = decode_slice_exact(&body_b64[8..], &mut tail_buf)?;
+        debug_assert_eq!(tail_written, 2);
+        expiry[6..8].copy_from_slice(&tail_buf[..2]);
+        if !verify(&[&expiry]) {
+            return Err(RequestStateError::IntegrityCheckFailed);
+        }
+        return Ok((i64::from_be_bytes(expiry), Vec::new()));
+    }
+
+    // `payload_len >= 1`: `body_b64[8..12]` is a full 4-char quantum decoding
+    // to `[expiry[6], expiry[7], payload[0]]`; `decoded_len_estimate(4) == 6`.
+    let mut bridge = [0u8; 6];
+    let bridge_written = decode_slice_exact(&body_b64[8..12], &mut bridge)?;
+    debug_assert_eq!(bridge_written, 3);
+    expiry[6] = bridge[0];
+    expiry[7] = bridge[1];
+
+    let rest_b64 = &body_b64[12..];
+    let mut payload = vec![0u8; payload_len];
+    payload[0] = bridge[2];
+
+    if rest_b64.is_empty() {
+        debug_assert_eq!(payload_len, 1);
+        if !verify(&[&expiry[..6], &bridge[..3]]) {
+            return Err(RequestStateError::IntegrityCheckFailed);
+        }
+        return Ok((i64::from_be_bytes(expiry), payload));
+    }
+
+    // Decode `rest_b64` into `&mut payload[1..]` with exact capacity (`payload_len`).
+    // `base64::Engine::decode_slice` requires output length >= `(n / 4 + 1) * 3`,
+    // so for `rest_b64.len() >= 8` we split off a 4..=7 char tail aligned on a
+    // 4-char boundary: the remaining `4m`-char bulk decodes directly into
+    // `&mut payload[1..]` (which has `3m + tail_exact >= 3m + 3` bytes).
+    let rest_written = if rest_b64.len() < 8 {
+        let mut tail_buf = [0u8; 9];
+        let written = decode_slice_exact(rest_b64, &mut tail_buf)?;
+        payload[1..1 + written].copy_from_slice(&tail_buf[..written]);
+        written
+    } else {
+        let rem = rest_b64.len() % 4;
+        let tail_chars = if rem == 0 { 4 } else { rem + 4 };
+        let (bulk_b64, tail_b64) = rest_b64.split_at(rest_b64.len() - tail_chars);
+        let bulk_written = decode_slice_exact(bulk_b64, &mut payload[1..])?;
+        let mut tail_buf = [0u8; 9];
+        let tail_written = decode_slice_exact(tail_b64, &mut tail_buf)?;
+        payload[1 + bulk_written..1 + bulk_written + tail_written]
+            .copy_from_slice(&tail_buf[..tail_written]);
+        bulk_written + tail_written
+    };
+    debug_assert_eq!(1 + rest_written, payload_len);
+
+    if !verify(&[&expiry[..6], &bridge[..3], &payload[1..]]) {
+        return Err(RequestStateError::IntegrityCheckFailed);
+    }
+    Ok((i64::from_be_bytes(expiry), payload))
+}
+
+#[inline]
+fn check_expiry(expiry: i64, now_ms: i64) -> Result<(), RequestStateError> {
+    if expiry != 0 && now_ms > expiry {
+        return Err(RequestStateError::Expired);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1489,6 +2017,145 @@ mod tests {
                 let _ = codec.open(&candidate);
                 let _ = codec.open_with(&candidate, b"context");
             }
+        }
+
+        #[test]
+        fn prepared_hmac_matches_hmac_crate_across_key_and_payload_lengths() {
+            let mut lens: Vec<usize> = (0..=66).collect();
+            lens.extend_from_slice(&[127, 128, 129, 512]);
+
+            for key_len in [1usize, 32, 63, 64, 65, 128] {
+                let key: Vec<u8> = (0..key_len)
+                    .map(|i| (i as u8).wrapping_mul(37).wrapping_add(5))
+                    .collect();
+                let codec_v1 = RequestStateCodec::new_unchecked(key.clone());
+                for ad_len in [0usize, 1, 23, 64, 100] {
+                    let ad: Vec<u8> = (0..ad_len).map(|i| b'a' + (i % 26) as u8).collect();
+                    for &payload_len in &lens {
+                        let payload: Vec<u8> = (0..payload_len)
+                            .map(|i| (i as u8).wrapping_mul(13))
+                            .collect();
+                        let expiry: i64 = if payload_len % 2 == 0 {
+                            0
+                        } else {
+                            1_700_000_000_000
+                        };
+                        let mut opts = SealOptions::new().associated_data(&ad);
+                        if expiry != 0 {
+                            opts = opts.ttl(Duration::from_millis(expiry as u64));
+                        }
+                        let sealed = codec_v1.seal_at(&payload, &opts, 0);
+                        let mut full_body = expiry.to_be_bytes().to_vec();
+                        full_body.extend_from_slice(&payload);
+                        let expected_tag = RequestStateCodec::mac_v1(&key, &ad, &full_body)
+                            .finalize()
+                            .into_bytes();
+                        let expected = raw_rs1(&full_body, expected_tag.as_slice());
+                        assert_eq!(
+                            sealed, expected,
+                            "rs1 mismatch for key_len={key_len} ad_len={ad_len} payload_len={payload_len}"
+                        );
+                        let opened = codec_v1
+                            .open_at(&sealed, &ad, expiry)
+                            .expect("rs1 open must succeed");
+                        assert_eq!(opened, payload);
+                        assert_eq!(opened.capacity(), payload.len());
+                    }
+                }
+
+                if key_len >= RequestStateCodec::MIN_KEY_LENGTH {
+                    for kid_len in [1usize, 10, 31, 32, 64, 255] {
+                        let kid: String = (0..kid_len)
+                            .map(|i| char::from(b'a' + (i % 26) as u8))
+                            .collect();
+                        let signer = RequestStateCodec::new_with_keyring(
+                            kid.as_str(),
+                            [("active-other", KEY_B), (kid.as_str(), key.as_slice())],
+                        )
+                        .unwrap();
+                        let verifier = RequestStateCodec::new_with_keyring(
+                            "active-other",
+                            [("active-other", KEY_B), (kid.as_str(), key.as_slice())],
+                        )
+                        .unwrap();
+                        let ad = b"user:alice|tools/call:weather";
+                        for &payload_len in
+                            &[0usize, 1, 2, 3, 4, 7, 8, 9, 12, 55, 56, 63, 64, 65, 256]
+                        {
+                            let payload: Vec<u8> =
+                                (0..payload_len).map(|i| (i as u8) ^ 0x5a).collect();
+                            let expiry: i64 = 1_700_000_000_000;
+                            let opts = SealOptions::new()
+                                .associated_data(ad)
+                                .ttl(Duration::from_millis(expiry as u64));
+                            let sealed = signer.seal_at(&payload, &opts, 0);
+                            let mut full_body = expiry.to_be_bytes().to_vec();
+                            full_body.extend_from_slice(&payload);
+                            let expected_tag =
+                                RequestStateCodec::mac_v2(&key, kid.as_bytes(), ad, &full_body)
+                                    .finalize()
+                                    .into_bytes();
+                            let expected =
+                                raw_rs2(kid.as_bytes(), &full_body, expected_tag.as_slice());
+                            assert_eq!(
+                                sealed, expected,
+                                "rs2 mismatch for key_len={key_len} kid_len={kid_len} payload_len={payload_len}"
+                            );
+                            let opened = signer
+                                .open_at(&sealed, ad, expiry)
+                                .expect("rs2 active open must succeed");
+                            assert_eq!(opened, payload);
+                            assert_eq!(opened.capacity(), payload.len());
+                            let opened_rotated = verifier
+                                .open_at(&sealed, ad, expiry)
+                                .expect("rs2 rotated open must succeed");
+                            assert_eq!(opened_rotated, payload);
+                            assert_eq!(opened_rotated.capacity(), payload.len());
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn non_canonical_base64_and_tag_error_precedence() {
+            let codec = two_key_ring("a");
+            let token = codec.seal(b"hello");
+            let parts: Vec<&str> = token.split('.').collect();
+            assert_eq!(parts.len(), 4);
+
+            // Non-canonical trailing bits in tag: 43-char tag encodes 32 bytes (258 bits -> 2 trailing zero bits).
+            let tag_bytes = URL_SAFE_NO_PAD.decode(parts[3]).unwrap();
+            let mut tag_chars: Vec<u8> = parts[3].as_bytes().to_vec();
+            let last = tag_chars.len() - 1;
+            let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let pos = alpha.iter().position(|&c| c == tag_chars[last]).unwrap();
+            tag_chars[last] = alpha[pos ^ 1];
+            let non_canonical_tag = std::str::from_utf8(&tag_chars).unwrap();
+            assert!(URL_SAFE_NO_PAD.decode(non_canonical_tag).is_err());
+            let bad_tag_token = replace_segment(&token, 3, non_canonical_tag);
+            assert!(matches!(
+                codec.open(&bad_tag_token),
+                Err(RequestStateError::InvalidEncoding)
+            ));
+
+            // Oversized invalid base64 tag must still report InvalidEncoding.
+            let oversized_invalid_tag = format!("{}!", parts[3]);
+            let bad_enc_token = replace_segment(&token, 3, &oversized_invalid_tag);
+            assert!(matches!(
+                codec.open(&bad_enc_token),
+                Err(RequestStateError::InvalidEncoding)
+            ));
+
+            // Oversized valid base64 tag must report IntegrityCheckFailed.
+            let mut oversized_bytes = tag_bytes;
+            oversized_bytes.push(0);
+            let oversized_valid_tag = URL_SAFE_NO_PAD.encode(oversized_bytes);
+            let bad_len_token = replace_segment(&token, 3, &oversized_valid_tag);
+            assert!(matches!(
+                codec.open(&bad_len_token),
+                Err(RequestStateError::IntegrityCheckFailed)
+            ));
         }
     }
 }
