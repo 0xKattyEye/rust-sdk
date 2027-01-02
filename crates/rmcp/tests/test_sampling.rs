@@ -723,6 +723,193 @@ async fn test_validate_accepts_valid_tool_conversation() {
 }
 
 #[tokio::test]
+async fn test_validate_rejects_duplicate_tool_use_ids_in_same_message() {
+    let assistant_dup = SamplingMessage::new_multiple(
+        Role::Assistant,
+        vec![
+            SamplingMessageContentBlock::tool_use("call_1", "tool_a", Default::default()),
+            SamplingMessageContentBlock::tool_use("call_1", "tool_b", Default::default()),
+        ],
+    );
+
+    let single_result = CreateMessageRequestParams::new(
+        vec![
+            assistant_dup.clone(),
+            SamplingMessage::user_tool_result("call_1", vec![ContentBlock::text("result")]),
+        ],
+        100,
+    );
+    let err = single_result.validate().unwrap_err();
+    assert!(
+        err.contains("Duplicate ToolUse id 'call_1'"),
+        "unexpected error: {err}"
+    );
+
+    let double_result = CreateMessageRequestParams::new(
+        vec![
+            assistant_dup,
+            SamplingMessage::new_multiple(
+                Role::User,
+                vec![
+                    SamplingMessageContentBlock::tool_result(
+                        "call_1",
+                        vec![ContentBlock::text("a")],
+                    ),
+                    SamplingMessageContentBlock::tool_result(
+                        "call_1",
+                        vec![ContentBlock::text("b")],
+                    ),
+                ],
+            ),
+        ],
+        100,
+    );
+    let err = double_result.validate().unwrap_err();
+    assert!(
+        err.contains("Duplicate ToolUse id 'call_1'"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_validate_rejects_duplicate_tool_use_ids_across_turns() {
+    let params = CreateMessageRequestParams::new(
+        vec![
+            SamplingMessage::assistant_tool_use("call_1", "tool_a", Default::default()),
+            SamplingMessage::user_tool_result("call_1", vec![ContentBlock::text("first")]),
+            SamplingMessage::assistant_tool_use("call_1", "tool_b", Default::default()),
+            SamplingMessage::user_tool_result("call_1", vec![ContentBlock::text("second")]),
+        ],
+        100,
+    );
+
+    let err = params.validate().unwrap_err();
+    assert!(
+        err.contains("Duplicate ToolUse id 'call_1'"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_validate_rejects_unbalanced_tool_use_before_next_message() {
+    let assistant_then_assistant = CreateMessageRequestParams::new(
+        vec![
+            SamplingMessage::assistant_tool_use("call_1", "tool_a", Default::default()),
+            SamplingMessage::assistant_tool_use("call_2", "tool_b", Default::default()),
+            SamplingMessage::user_tool_result("call_1", vec![ContentBlock::text("a")]),
+            SamplingMessage::user_tool_result("call_2", vec![ContentBlock::text("b")]),
+        ],
+        100,
+    );
+    let err = assistant_then_assistant.validate().unwrap_err();
+    assert!(
+        err.contains("not balanced with ToolResult"),
+        "unexpected error: {err}"
+    );
+
+    let assistant_then_text_assistant = CreateMessageRequestParams::new(
+        vec![
+            SamplingMessage::assistant_tool_use("call_1", "tool_a", Default::default()),
+            SamplingMessage::assistant_text("intervening assistant message"),
+            SamplingMessage::user_tool_result("call_1", vec![ContentBlock::text("a")]),
+        ],
+        100,
+    );
+    let err = assistant_then_text_assistant.validate().unwrap_err();
+    assert!(
+        err.contains("not balanced with ToolResult"),
+        "unexpected error: {err}"
+    );
+
+    let assistant_then_plain_user = CreateMessageRequestParams::new(
+        vec![
+            SamplingMessage::assistant_tool_use("call_1", "tool_a", Default::default()),
+            SamplingMessage::user_text("intervening user text"),
+            SamplingMessage::user_tool_result("call_1", vec![ContentBlock::text("a")]),
+        ],
+        100,
+    );
+    let err = assistant_then_plain_user.validate().unwrap_err();
+    assert!(
+        err.contains("not balanced with ToolResult"),
+        "unexpected error: {err}"
+    );
+
+    let result_before_use = CreateMessageRequestParams::new(
+        vec![
+            SamplingMessage::user_tool_result("call_1", vec![ContentBlock::text("a")]),
+            SamplingMessage::assistant_tool_use("call_1", "tool_a", Default::default()),
+        ],
+        100,
+    );
+    let err = result_before_use.validate().unwrap_err();
+    assert!(
+        err.contains("has no matching ToolUse"),
+        "unexpected error: {err}"
+    );
+
+    let duplicate_result = CreateMessageRequestParams::new(
+        vec![
+            SamplingMessage::assistant_tool_use("call_1", "tool_a", Default::default()),
+            SamplingMessage::new_multiple(
+                Role::User,
+                vec![
+                    SamplingMessageContentBlock::tool_result(
+                        "call_1",
+                        vec![ContentBlock::text("a")],
+                    ),
+                    SamplingMessageContentBlock::tool_result(
+                        "call_1",
+                        vec![ContentBlock::text("b")],
+                    ),
+                ],
+            ),
+        ],
+        100,
+    );
+    let err = duplicate_result.validate().unwrap_err();
+    assert!(
+        err.contains("has no matching ToolUse"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_validate_accepts_multi_round_unique_tool_uses() {
+    let params = CreateMessageRequestParams::new(
+        vec![
+            SamplingMessage::user_text("Check weather and time"),
+            SamplingMessage::new_multiple(
+                Role::Assistant,
+                vec![
+                    SamplingMessageContentBlock::tool_use("call_1", "weather", Default::default()),
+                    SamplingMessageContentBlock::tool_use("call_2", "time", Default::default()),
+                ],
+            ),
+            SamplingMessage::new_multiple(
+                Role::User,
+                vec![
+                    SamplingMessageContentBlock::tool_result(
+                        "call_2",
+                        vec![ContentBlock::text("12:00")],
+                    ),
+                    SamplingMessageContentBlock::tool_result(
+                        "call_1",
+                        vec![ContentBlock::text("72°F")],
+                    ),
+                ],
+            ),
+            SamplingMessage::assistant_tool_use("call_3", "summary", Default::default()),
+            SamplingMessage::user_tool_result("call_3", vec![ContentBlock::text("done")]),
+            SamplingMessage::assistant_text("All set."),
+        ],
+        100,
+    );
+
+    assert!(params.validate().is_ok());
+}
+
+#[tokio::test]
 async fn test_create_message_result_validate_rejects_user_role() {
     let result = CreateMessageResult::new(
         SamplingMessage::user_text("This should not be a user message"),

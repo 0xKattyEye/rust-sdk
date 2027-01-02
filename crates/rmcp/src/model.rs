@@ -3461,24 +3461,43 @@ impl CreateMessageRequestParams {
     }
 
     fn validate_tool_use_result_balance(&self) -> Result<(), String> {
-        let mut pending_tool_use_ids: Vec<String> = Vec::new();
+        let mut seen_tool_use_ids = std::collections::BTreeSet::new();
+        let mut pending_tool_use_ids = std::collections::BTreeSet::new();
         for msg in &self.messages {
             if msg.role == Role::Assistant {
+                if !pending_tool_use_ids.is_empty() {
+                    return Err(format!(
+                        "ToolUse with id(s) {:?} not balanced with ToolResult",
+                        pending_tool_use_ids.into_iter().collect::<Vec<_>>()
+                    ));
+                }
                 for content in msg.content.iter() {
                     if let SamplingMessageContentBlock::ToolUse(tu) = content {
-                        pending_tool_use_ids.push(tu.id.clone());
+                        if !seen_tool_use_ids.insert(tu.id.clone()) {
+                            return Err(format!("Duplicate ToolUse id '{}'", tu.id));
+                        }
+                        pending_tool_use_ids.insert(tu.id.clone());
                     }
                 }
             } else if msg.role == Role::User {
+                let has_tool_result = msg
+                    .content
+                    .iter()
+                    .any(|c| matches!(c, SamplingMessageContentBlock::ToolResult(_)));
+                if !has_tool_result && !pending_tool_use_ids.is_empty() {
+                    return Err(format!(
+                        "ToolUse with id(s) {:?} not balanced with ToolResult",
+                        pending_tool_use_ids.into_iter().collect::<Vec<_>>()
+                    ));
+                }
                 for content in msg.content.iter() {
-                    if let SamplingMessageContentBlock::ToolResult(tr) = content {
-                        if !pending_tool_use_ids.contains(&tr.tool_use_id) {
-                            return Err(format!(
-                                "ToolResult with toolUseId '{}' has no matching ToolUse",
-                                tr.tool_use_id
-                            ));
-                        }
-                        pending_tool_use_ids.retain(|id| id != &tr.tool_use_id);
+                    if let SamplingMessageContentBlock::ToolResult(tr) = content
+                        && !pending_tool_use_ids.remove(&tr.tool_use_id)
+                    {
+                        return Err(format!(
+                            "ToolResult with toolUseId '{}' has no matching ToolUse",
+                            tr.tool_use_id
+                        ));
                     }
                 }
             }
@@ -3486,7 +3505,7 @@ impl CreateMessageRequestParams {
         if !pending_tool_use_ids.is_empty() {
             return Err(format!(
                 "ToolUse with id(s) {:?} not balanced with ToolResult",
-                pending_tool_use_ids
+                pending_tool_use_ids.into_iter().collect::<Vec<_>>()
             ));
         }
         Ok(())
