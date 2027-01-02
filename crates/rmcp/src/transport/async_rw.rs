@@ -103,10 +103,11 @@ enum PendingErrorResponse {
     Flush,
 }
 
-/// Outcome of a single bounded line read.
-enum LineRead {
-    /// A whole `\n`-terminated line is in `line_buf`.
-    Line,
+/// Outcome of a single bounded line read and decode step.
+enum LineRead<T> {
+    /// A whole line was read and parsed (either directly from the `BufReader`
+    /// buffer or via `line_buf`).
+    Parsed(Result<Option<T>, JsonRpcMessageCodecError>),
     /// The line exceeded `max_line_length`; it has been dropped.
     Oversized(Option<OversizedMessage>),
     /// The peer closed the stream.
@@ -164,8 +165,12 @@ where
         self
     }
 
-    /// Read one `\n`-terminated line into `self.line_buf` without ever letting
-    /// it grow past `self.max_line_length`.
+    /// Read and parse one `\n`-terminated line without ever letting `self.line_buf`
+    /// grow past `self.max_line_length`.
+    ///
+    /// When `self.line_buf` is empty and the buffered chunk already holds a full
+    /// line within `self.max_line_length`, the line is parsed directly from the
+    /// `BufReader` buffer without copying into `self.line_buf`.
     ///
     /// This replaces `read_until`, which cannot be bounded: it does not return
     /// until it reaches a delimiter or EOF, so by the time its length could be
@@ -173,87 +178,99 @@ where
     /// `fill_buf`/`consume` lets the limit be checked before each append.
     ///
     /// Cancellation safety is preserved. `fill_buf` consumes nothing if the
-    /// future is dropped, and the copy into `line_buf` and the matching
-    /// `consume` are synchronous with no await between them, so a cancelled
-    /// read leaves a partial line in `line_buf` for the next call to resume,
-    /// exactly as `read_until` did.
-    async fn read_line(&mut self) -> LineRead {
+    /// future is dropped, and any zero-copy parse, copy into `line_buf`, and
+    /// matching `consume` are synchronous with no await between them, so a
+    /// cancelled read leaves a partial line in `line_buf` for the next call to
+    /// resume, exactly as `read_until` did.
+    async fn read_line(&mut self) -> LineRead<RxJsonRpcMessage<Role>> {
         loop {
-            // The borrow of `self.read` taken by `fill_buf` has to end before
-            // `consume` can be called, so the decision is made in this block
-            // and applied after it.
-            let (consumed, step) = {
-                let available = match self.read.fill_buf().await {
-                    Ok(available) => available,
-                    Err(e) => return LineRead::Io(e),
-                };
-                if available.is_empty() {
-                    return LineRead::Eof;
-                }
-
-                let newline = available.iter().position(|b| *b == b'\n');
-                let take = newline.map_or(available.len(), |idx| idx + 1);
-
-                if self.discarding {
-                    // Still dropping the tail of a line already rejected.
-                    self.oversized_response_scanner.feed(&available[..take]);
-                    (
-                        take,
-                        newline.map(|_| Step::EndDiscard).unwrap_or(Step::More),
-                    )
-                } else if self.line_buf.len().saturating_add(take) > self.max_line_length {
-                    tracing::error!(
-                        max_line_length = self.max_line_length,
-                        "Incoming message exceeded the maximum line length, discarding it"
-                    );
-                    let prefix_length = OVERSIZED_LINE_PREFIX_LENGTH.min(self.max_line_length);
-                    self.oversized_line_prefix.clear();
-                    self.oversized_line_prefix.extend_from_slice(
-                        &self.line_buf[..self.line_buf.len().min(prefix_length)],
-                    );
-                    let remaining = prefix_length - self.oversized_line_prefix.len();
-                    self.oversized_line_prefix
-                        .extend_from_slice(&available[..take.min(remaining)]);
-                    self.oversized_response_scanner = OversizedResponseScanner::default();
-                    self.oversized_response_scanner.feed(&self.line_buf);
-                    self.oversized_response_scanner.feed(&available[..take]);
-                    self.line_buf.clear();
-                    self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
-                    (
-                        take,
-                        if newline.is_some() {
-                            // The oversized line ends here, nothing left to skip.
-                            Step::Oversized
-                        } else {
-                            Step::OversizedNeedsDiscard
-                        },
-                    )
-                } else {
-                    self.line_buf.extend_from_slice(&available[..take]);
-                    (
-                        take,
-                        if newline.is_some() {
-                            Step::Line
-                        } else {
-                            Step::More
-                        },
-                    )
-                }
+            let available = match self.read.fill_buf().await {
+                Ok(available) => available,
+                Err(e) => return LineRead::Io(e),
             };
-            self.read.consume(consumed);
+            if available.is_empty() {
+                return LineRead::Eof;
+            }
 
-            match step {
-                Step::Line => return LineRead::Line,
-                Step::More => {}
-                Step::EndDiscard => {
+            let newline = find_newline(available);
+
+            // Fast path: when `line_buf` is empty and the buffered slice already
+            // holds a complete line within the limit, parse directly from the
+            // `BufReader` buffer with zero copy into `line_buf`.
+            if !self.discarding
+                && self.line_buf.is_empty()
+                && let Some(idx) = newline
+            {
+                let take = idx + 1;
+                if take <= self.max_line_length {
+                    let line = without_carriage_return(&available[..idx]);
+                    if line.is_empty() {
+                        self.read.consume(take);
+                        continue;
+                    }
+                    let parsed =
+                        try_parse_with_compatibility::<RxJsonRpcMessage<Role>>(line, "receive");
+                    self.read.consume(take);
+                    return LineRead::Parsed(parsed);
+                }
+            }
+
+            let take = newline.map_or(available.len(), |idx| idx + 1);
+
+            if self.discarding {
+                // Still dropping the tail of a line already rejected.
+                self.oversized_response_scanner.feed(&available[..take]);
+                let ended = newline.is_some();
+                self.read.consume(take);
+                if ended {
                     self.discarding = false;
                     return LineRead::Oversized(self.finish_oversized_line());
                 }
-                Step::Oversized => {
+            } else if self.line_buf.len().saturating_add(take) > self.max_line_length {
+                tracing::error!(
+                    max_line_length = self.max_line_length,
+                    "Incoming message exceeded the maximum line length, discarding it"
+                );
+                let prefix_length = OVERSIZED_LINE_PREFIX_LENGTH.min(self.max_line_length);
+                self.oversized_line_prefix.clear();
+                self.oversized_line_prefix
+                    .extend_from_slice(&self.line_buf[..self.line_buf.len().min(prefix_length)]);
+                let remaining = prefix_length - self.oversized_line_prefix.len();
+                self.oversized_line_prefix
+                    .extend_from_slice(&available[..take.min(remaining)]);
+                self.oversized_response_scanner = OversizedResponseScanner::default();
+                self.oversized_response_scanner.feed(&self.line_buf);
+                self.oversized_response_scanner.feed(&available[..take]);
+                self.line_buf.clear();
+                self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
+                let ended = newline.is_some();
+                self.read.consume(take);
+                if ended {
+                    // The oversized line ends here, nothing left to skip.
                     return LineRead::Oversized(self.finish_oversized_line());
                 }
-                Step::OversizedNeedsDiscard => {
-                    self.discarding = true;
+                self.discarding = true;
+            } else {
+                self.line_buf.extend_from_slice(&available[..take]);
+                self.read.consume(take);
+                if newline.is_some() {
+                    let line = without_carriage_return(
+                        self.line_buf.strip_suffix(b"\n").unwrap_or(&self.line_buf),
+                    );
+                    if line.is_empty() {
+                        self.line_buf.clear();
+                        if self.line_buf.capacity() > MAX_RETAINED_BUFFER_CAPACITY {
+                            self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
+                        }
+                        continue;
+                    }
+                    let parsed =
+                        try_parse_with_compatibility::<RxJsonRpcMessage<Role>>(line, "receive");
+                    self.line_buf.clear();
+                    if self.line_buf.capacity() > MAX_RETAINED_BUFFER_CAPACITY {
+                        self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
+                    }
+                    return LineRead::Parsed(parsed);
                 }
             }
         }
@@ -646,15 +663,6 @@ impl OversizedResponseScanner {
     }
 }
 
-/// What to do once the `fill_buf` borrow has been released.
-enum Step {
-    Line,
-    More,
-    EndDiscard,
-    Oversized,
-    OversizedNeedsDiscard,
-}
-
 #[cfg(feature = "client")]
 impl<R, W> AsyncRwTransport<crate::RoleClient, R, W>
 where
@@ -739,8 +747,8 @@ where
             // whole line has been consumed. Clearing at the top of the loop (the
             // behaviour before #947) discarded the partial read and so dropped
             // incoming requests under concurrent response load.
-            match self.read_line().await {
-                LineRead::Line => {}
+            let parsed = match self.read_line().await {
+                LineRead::Parsed(parsed) => parsed,
                 LineRead::Oversized(Some(OversizedMessage::Request(id))) => {
                     self.pending_error_response = Some(PendingErrorResponse::Queue(Some(id)));
                     continue;
@@ -761,23 +769,7 @@ where
                     tracing::error!("Error reading from stream: {}", e);
                     return None;
                 }
-            }
-            // A returned `read_line` means a full line is buffered. Parse it
-            // (borrowing `line_buf`), then clear the buffer, keeping up to
-            // `MAX_RETAINED_BUFFER_CAPACITY` for the next read, before handling
-            // the parse result.
-            let parsed = {
-                let line = without_carriage_return(
-                    self.line_buf.strip_suffix(b"\n").unwrap_or(&self.line_buf),
-                );
-                if line.is_empty() {
-                    self.line_buf.clear();
-                    continue;
-                }
-                try_parse_with_compatibility::<RxJsonRpcMessage<Role>>(line, "receive")
             };
-            self.line_buf.clear();
-            self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
             match parsed {
                 Ok(Some(msg)) => return Some(msg),
                 Ok(None) => continue,
@@ -864,6 +856,64 @@ fn without_carriage_return(s: &[u8]) -> &[u8] {
     s.strip_suffix(b"\r").unwrap_or(s)
 }
 
+/// Find the index of the first `b'\n'` byte in `bytes` using 4-way unrolled
+/// 64-bit SWAR scanning (32 bytes per loop iteration, 8 bytes per tail word).
+#[inline]
+fn find_newline(bytes: &[u8]) -> Option<usize> {
+    const NL_U64: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    const LO_U64: u64 = 0x0101_0101_0101_0101;
+    const HI_U64: u64 = 0x8080_8080_8080_8080;
+
+    let mut base = 0;
+    let (chunks, rem) = bytes.as_chunks::<32>();
+    for chunk in chunks {
+        let [w0, w1, w2, w3] =
+            [0, 8, 16, 24].map(|off| u64::from_le_bytes(chunk[off..off + 8].try_into().unwrap()));
+        let x0 = w0 ^ NL_U64;
+        let x1 = w1 ^ NL_U64;
+        let x2 = w2 ^ NL_U64;
+        let x3 = w3 ^ NL_U64;
+        let m0 = x0.wrapping_sub(LO_U64) & !x0;
+        let m1 = x1.wrapping_sub(LO_U64) & !x1;
+        let m2 = x2.wrapping_sub(LO_U64) & !x2;
+        let m3 = x3.wrapping_sub(LO_U64) & !x3;
+        if ((m0 | m1 | m2 | m3) & HI_U64) != 0 {
+            let h0 = m0 & HI_U64;
+            if h0 != 0 {
+                return Some(base + (h0.trailing_zeros() >> 3) as usize);
+            }
+            let h1 = m1 & HI_U64;
+            if h1 != 0 {
+                return Some(base + 8 + (h1.trailing_zeros() >> 3) as usize);
+            }
+            let h2 = m2 & HI_U64;
+            if h2 != 0 {
+                return Some(base + 16 + (h2.trailing_zeros() >> 3) as usize);
+            }
+            return Some(base + 24 + ((m3 & HI_U64).trailing_zeros() >> 3) as usize);
+        }
+        base += 32;
+    }
+
+    let (chunks8, tail) = rem.as_chunks::<8>();
+    for chunk in chunks8 {
+        let w = u64::from_le_bytes(*chunk);
+        let x = w ^ NL_U64;
+        let m = x.wrapping_sub(LO_U64) & !x & HI_U64;
+        if m != 0 {
+            return Some(base + (m.trailing_zeros() >> 3) as usize);
+        }
+        base += 8;
+    }
+
+    for (i, &b) in tail.iter().enumerate() {
+        if b == b'\n' {
+            return Some(base + i);
+        }
+    }
+    None
+}
+
 /// UTF-8 byte order mark. RFC 8259 §8.1 allows JSON parsers to ignore a leading BOM.
 const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";
 
@@ -940,10 +990,10 @@ fn try_parse_with_compatibility<T: serde::de::DeserializeOwned>(
     context: &str,
 ) -> Result<Option<T>, JsonRpcMessageCodecError> {
     let line = line.strip_prefix(UTF8_BOM.as_slice()).unwrap_or(line);
-    if let Ok(line_str) = std::str::from_utf8(line) {
-        match serde_json::from_slice(line) {
-            Ok(item) => Ok(Some(item)),
-            Err(e) => {
+    match serde_json::from_slice(line) {
+        Ok(item) => Ok(Some(item)),
+        Err(e) => {
+            if let Ok(line_str) = std::str::from_utf8(line) {
                 if let Ok(json_value) = serde_json::from_str::<serde_json::Value>(line_str)
                     && let Some(method) =
                         json_value.get("method").and_then(serde_json::Value::as_str)
@@ -966,13 +1016,9 @@ fn try_parse_with_compatibility<T: serde::de::DeserializeOwned>(
                     line_str,
                     e
                 );
-                Err(JsonRpcMessageCodecError::Serde(e))
             }
+            Err(JsonRpcMessageCodecError::Serde(e))
         }
-    } else {
-        serde_json::from_slice(line)
-            .map(Some)
-            .map_err(JsonRpcMessageCodecError::Serde)
     }
 }
 
@@ -1013,9 +1059,7 @@ impl<T: DeserializeOwned> Decoder for JsonRpcMessageCodec<T> {
             // there's no max_length set, we'll read to the end of the buffer.
             let read_to = std::cmp::min(self.max_length.saturating_add(1), buf.len());
 
-            let newline_offset = buf[self.next_index..read_to]
-                .iter()
-                .position(|b| *b == b'\n');
+            let newline_offset = find_newline(&buf[self.next_index..read_to]);
 
             match (self.is_discarding, newline_offset) {
                 (true, Some(offset)) => {
@@ -1037,24 +1081,26 @@ impl<T: DeserializeOwned> Decoder for JsonRpcMessageCodec<T> {
                     }
                 }
                 (false, Some(offset)) => {
-                    // Found a line!
+                    // Found a line! Borrow directly from `buf` and advance past
+                    // the frame instead of `split_to`, avoiding a `BytesMut`
+                    // split on every message.
                     let newline_index = offset + self.next_index;
                     self.next_index = 0;
-                    let line = buf.split_to(newline_index + 1);
-                    let line = &line[..line.len() - 1];
-                    let line = without_carriage_return(line);
+                    let line = without_carriage_return(&buf[..newline_index]);
                     // A blank line carries no message; skip it, as the stdio
                     // transport's own reader does, instead of failing to parse "".
                     if line.is_empty() {
+                        buf.advance(newline_index + 1);
                         continue;
                     }
 
                     // Use compatibility handling function
-                    let item = match try_parse_with_compatibility(line, "decode")? {
-                        Some(item) => item,
+                    let parsed = try_parse_with_compatibility(line, "decode");
+                    buf.advance(newline_index + 1);
+                    match parsed? {
+                        Some(item) => return Ok(Some(item)),
                         None => continue, // Skip non-standard message
-                    };
-                    return Ok(Some(item));
+                    }
                 }
                 (false, None) if buf.len() > self.max_length => {
                     // Reached the maximum length without finding a
@@ -1082,15 +1128,13 @@ impl<T: DeserializeOwned> Decoder for JsonRpcMessageCodec<T> {
                 if buf.is_empty() || buf == &b"\r"[..] {
                     None
                 } else {
-                    let line = buf.split_to(buf.len());
-                    let line = without_carriage_return(&line);
+                    let len = buf.len();
+                    let line = without_carriage_return(&buf[..]);
 
                     // Use compatibility handling function
-                    let item = match try_parse_with_compatibility(line, "decode_eof")? {
-                        Some(item) => item,
-                        None => return Ok(None), // Skip non-standard message
-                    };
-                    Some(item)
+                    let parsed = try_parse_with_compatibility(line, "decode_eof");
+                    buf.advance(len);
+                    parsed?
                 }
             }
         })
