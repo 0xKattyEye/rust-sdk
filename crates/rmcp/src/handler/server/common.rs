@@ -4,6 +4,7 @@ use std::{
     any::TypeId,
     cell::RefCell,
     collections::HashMap,
+    hash::{BuildHasher, Hasher},
     sync::{Arc, LazyLock},
 };
 
@@ -12,48 +13,159 @@ use schemars::JsonSchema;
 use crate::{
     ErrorData, RoleServer,
     model::{JsonObject, PaginatedRequestParams},
-    schemars::generate::SchemaSettings,
+    schemars::generate::SchemaGenerator,
     service::RequestContext,
 };
+
+/// Fast non-cryptographic hasher for already-unique `TypeId` keys (avoids SipHash overhead).
+#[derive(Default)]
+struct TypeIdBuildHasher;
+
+struct TypeIdHasher {
+    state: u64,
+}
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl Hasher for TypeIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.state;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_K);
+        }
+        self.state = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.state = (self.state.rotate_left(5) ^ i).wrapping_mul(FX_K);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        let lo = i as u64;
+        let hi = (i >> 64) as u64;
+        let mut h = (self.state.rotate_left(5) ^ lo).wrapping_mul(FX_K);
+        h = (h.rotate_left(5) ^ hi).wrapping_mul(FX_K);
+        self.state = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.state = (self.state.rotate_left(5) ^ (i as u64)).wrapping_mul(FX_K);
+    }
+}
+
+impl BuildHasher for TypeIdBuildHasher {
+    type Hasher = TypeIdHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        TypeIdHasher { state: 0 }
+    }
+}
+
+#[derive(Clone, Default)]
+struct CachedTypeSchemas {
+    deserialize: Option<Arc<JsonObject>>,
+    serialize: Option<Arc<JsonObject>>,
+    input: Option<Result<Arc<JsonObject>, String>>,
+    output: Option<Arc<JsonObject>>,
+}
+
+const INLINE_CACHE_LIMIT: usize = 32;
+
+enum TypeMap {
+    Inline(Vec<(TypeId, CachedTypeSchemas)>),
+    Spilled(HashMap<TypeId, CachedTypeSchemas, TypeIdBuildHasher>),
+}
+
+impl TypeMap {
+    fn new() -> Self {
+        Self::Inline(Vec::new())
+    }
+
+    #[inline]
+    fn get(&self, key: &TypeId) -> Option<&CachedTypeSchemas> {
+        match self {
+            Self::Inline(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            Self::Spilled(map) => map.get(key),
+        }
+    }
+
+    fn entry_mut(&mut self, key: TypeId) -> &mut CachedTypeSchemas {
+        let needs_spill = matches!(
+            self,
+            Self::Inline(entries)
+                if entries.len() >= INLINE_CACHE_LIMIT && !entries.iter().any(|(k, _)| k == &key)
+        );
+        if needs_spill {
+            let Self::Inline(entries) = self else {
+                unreachable!();
+            };
+            let mut map = HashMap::with_capacity_and_hasher(entries.len() + 1, TypeIdBuildHasher);
+            for (k, v) in entries.drain(..) {
+                map.insert(k, v);
+            }
+            *self = Self::Spilled(map);
+        }
+        match self {
+            Self::Inline(entries) => {
+                if let Some(pos) = entries.iter().position(|(k, _)| k == &key) {
+                    &mut entries[pos].1
+                } else {
+                    entries.push((key, CachedTypeSchemas::default()));
+                    &mut entries.last_mut().expect("just pushed").1
+                }
+            }
+            Self::Spilled(map) => map.entry(key).or_default(),
+        }
+    }
+}
+
+impl Default for SchemaCache {
+    fn default() -> Self {
+        Self {
+            types: TypeMap::new(),
+        }
+    }
+}
+
+struct SchemaCache {
+    types: TypeMap,
+}
+
+thread_local! {
+    static SCHEMA_CACHE: RefCell<SchemaCache> = RefCell::new(SchemaCache::default());
+}
 
 /// Generates a JSON schema for a type, for the deserialize contract (what the type accepts).
 /// Use this for tool and prompt inputs.
 pub fn schema_for_type<T: JsonSchema + std::any::Any>() -> Arc<JsonObject> {
-    thread_local! {
-        static CACHE_FOR_TYPE: RefCell<HashMap<TypeId, Arc<JsonObject>>> = Default::default();
-    };
-    // explicitly to align json schema version to official specifications.
-    // refer to https://github.com/modelcontextprotocol/modelcontextprotocol/pull/655 for details.
-    //
-    // Note: AddNullable is intentionally NOT used here because the `nullable` keyword
-    // is an OpenAPI 3.0 extension, not part of JSON Schema 2020-12. Using it would
-    // cause validation failures with strict JSON Schema validators.
-    cached_schema::<T>(&CACHE_FOR_TYPE, SchemaSettings::draft2020_12())
-}
-
-/// Generates a JSON schema for a type, for the serialize contract (what the type writes).
-/// Use this for tool outputs: a result is serialised by the server, so its schema must describe
-/// what `Serialize` produces (an `Option` field with no `skip_serializing_if` is always present,
-/// a `Decimal` is a string, a `#[serde(default)]` field is always written).
-fn schema_for_serialized<T: JsonSchema + std::any::Any>() -> Arc<JsonObject> {
-    thread_local! {
-        static CACHE_FOR_SERIALIZED: RefCell<HashMap<TypeId, Arc<JsonObject>>> = Default::default();
-    };
-    cached_schema::<T>(
-        &CACHE_FOR_SERIALIZED,
-        SchemaSettings::draft2020_12().for_serialize(),
-    )
-}
-
-fn cached_schema<T: JsonSchema + std::any::Any>(
-    cache: &'static std::thread::LocalKey<RefCell<HashMap<TypeId, Arc<JsonObject>>>>,
-    settings: SchemaSettings,
-) -> Arc<JsonObject> {
-    cache.with(|cache| {
-        if let Some(schema) = cache.borrow().get(&TypeId::of::<T>()).cloned() {
+    let type_id = TypeId::of::<T>();
+    SCHEMA_CACHE.with(|cache| {
+        if let Some(schema) = cache
+            .borrow()
+            .types
+            .get(&type_id)
+            .and_then(|entry| entry.deserialize.as_ref())
+            .cloned()
+        {
             return schema;
         }
-        let generator = settings.into_generator();
+        // explicitly to align json schema version to official specifications.
+        // refer to https://github.com/modelcontextprotocol/modelcontextprotocol/pull/655 for details.
+        //
+        // Note: AddNullable is intentionally NOT used here because the `nullable` keyword
+        // is an OpenAPI 3.0 extension, not part of JSON Schema 2020-12. Using it would
+        // cause validation failures with strict JSON Schema validators.
+        let generator: SchemaGenerator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
         let schema = generator.into_root_schema_for::<T>();
         let object = serde_json::to_value(schema).expect("failed to serialize schema");
         let serde_json::Value::Object(object) = object else {
@@ -64,7 +176,45 @@ fn cached_schema<T: JsonSchema + std::any::Any>(
         let schema = Arc::new(object);
         cache
             .borrow_mut()
-            .insert(TypeId::of::<T>(), schema.clone());
+            .types
+            .entry_mut(type_id)
+            .deserialize = Some(schema.clone());
+        schema
+    })
+}
+
+/// Generates a JSON schema for a type, for the serialize contract (what the type writes).
+/// Use this for tool outputs: a result is serialised by the server, so its schema must describe
+/// what `Serialize` produces (an `Option` field with no `skip_serializing_if` is always present,
+/// a `Decimal` is a string, a `#[serde(default)]` field is always written).
+fn schema_for_serialized<T: JsonSchema + std::any::Any>() -> Arc<JsonObject> {
+    let type_id = TypeId::of::<T>();
+    SCHEMA_CACHE.with(|cache| {
+        if let Some(schema) = cache
+            .borrow()
+            .types
+            .get(&type_id)
+            .and_then(|entry| entry.serialize.as_ref())
+            .cloned()
+        {
+            return schema;
+        }
+        let generator = schemars::generate::SchemaSettings::draft2020_12()
+            .for_serialize()
+            .into_generator();
+        let schema = generator.into_root_schema_for::<T>();
+        let object = serde_json::to_value(schema).expect("failed to serialize schema");
+        let serde_json::Value::Object(object) = object else {
+            panic!(
+                "Schema serialization produced non-object value: expected JSON object but got {object:?}"
+            );
+        };
+        let schema = Arc::new(object);
+        cache
+            .borrow_mut()
+            .types
+            .entry_mut(type_id)
+            .serialize = Some(schema.clone());
         schema
     })
 }
@@ -94,15 +244,26 @@ fn validate_and_strip(raw: &Arc<JsonObject>, purpose: &str) -> Result<Arc<JsonOb
 /// Generate, validate, and strip a JSON schema for inputSchema (must have root type "object";
 /// top-level "title" and "description" are removed).
 pub fn schema_for_input<T: JsonSchema + std::any::Any>() -> Result<Arc<JsonObject>, String> {
-    thread_local! {
-        static CACHE_FOR_INPUT: RefCell<HashMap<TypeId, Result<Arc<JsonObject>, String>>> = Default::default();
-    };
-    CACHE_FOR_INPUT.with(|cache| {
-        if let Some(result) = cache.borrow().get(&TypeId::of::<T>()).cloned() {
+    let type_id = TypeId::of::<T>();
+    SCHEMA_CACHE.with(|cache| {
+        if let Some(result) = cache
+            .borrow()
+            .types
+            .get(&type_id)
+            .and_then(|entry| entry.input.as_ref())
+            .cloned()
+        {
             return result;
         }
-        let result = validate_and_strip(&schema_for_type::<T>(), "inputSchema");
-        cache.borrow_mut().insert(TypeId::of::<T>(), result.clone());
+        let raw = cache
+            .borrow()
+            .types
+            .get(&type_id)
+            .and_then(|entry| entry.deserialize.as_ref())
+            .cloned();
+        let raw = raw.unwrap_or_else(schema_for_type::<T>);
+        let result = validate_and_strip(&raw, "inputSchema");
+        cache.borrow_mut().types.entry_mut(type_id).input = Some(result.clone());
         result
     })
 }
@@ -132,18 +293,28 @@ fn strip_output(raw: &Arc<JsonObject>) -> Arc<JsonObject> {
 /// "title" and "description" are removed; output schemas are not restricted to root type
 /// "object").
 pub fn schema_for_output<T: JsonSchema + std::any::Any>() -> Arc<JsonObject> {
-    thread_local! {
-        static CACHE_FOR_OUTPUT: RefCell<HashMap<TypeId, Arc<JsonObject>>> = Default::default();
-    };
-
-    CACHE_FOR_OUTPUT.with(|cache| {
-        if let Some(schema) = cache.borrow().get(&TypeId::of::<T>()).cloned() {
+    let type_id = TypeId::of::<T>();
+    SCHEMA_CACHE.with(|cache| {
+        if let Some(schema) = cache
+            .borrow()
+            .types
+            .get(&type_id)
+            .and_then(|entry| entry.output.as_ref())
+            .cloned()
+        {
             return schema;
         }
 
-        let schema = strip_output(&schema_for_serialized::<T>());
+        let raw = cache
+            .borrow()
+            .types
+            .get(&type_id)
+            .and_then(|entry| entry.serialize.as_ref())
+            .cloned();
+        let raw = raw.unwrap_or_else(schema_for_serialized::<T>);
+        let schema = strip_output(&raw);
 
-        cache.borrow_mut().insert(TypeId::of::<T>(), schema.clone());
+        cache.borrow_mut().types.entry_mut(type_id).output = Some(schema.clone());
 
         schema
     })
@@ -496,5 +667,35 @@ mod tests {
     ) {
         let schema = schema_fn().unwrap();
         assert!(!schema.contains_key(field));
+    }
+
+    #[test]
+    fn test_schema_cache_spills_past_inline_limit_and_preserves_identity() {
+        macro_rules! check_ty {
+            ($($name:ident),+ $(,)?) => {
+                $(
+                    {
+                        #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+                        struct $name {
+                            value: i32,
+                        }
+                        let a = schema_for_input::<$name>().unwrap();
+                        let b = schema_for_input::<$name>().unwrap();
+                        assert!(Arc::ptr_eq(&a, &b));
+                        let o1 = schema_for_output::<$name>();
+                        let o2 = schema_for_output::<$name>();
+                        assert!(Arc::ptr_eq(&o1, &o2));
+                        assert_eq!(a.get("type"), Some(&serde_json::json!("object")));
+                        assert_eq!(o1.get("type"), Some(&serde_json::json!("object")));
+                    }
+                )+
+            };
+        }
+
+        check_ty!(
+            S00, S01, S02, S03, S04, S05, S06, S07, S08, S09, S10, S11, S12, S13, S14, S15, S16,
+            S17, S18, S19, S20, S21, S22, S23, S24, S25, S26, S27, S28, S29, S30, S31, S32, S33,
+            S34, S35, S36, S37, S38, S39
+        );
     }
 }

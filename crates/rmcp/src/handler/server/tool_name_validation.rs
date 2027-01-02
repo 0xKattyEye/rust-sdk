@@ -8,6 +8,73 @@
 
 use std::collections::HashSet;
 
+/// 128-bit ASCII lookup table derived at compile time from the exact SEP allowed character set.
+const VALID_TOOL_NAME_MASK: [u64; 2] = {
+    let mut mask = [0u64; 2];
+    let allowed = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+    let mut i = 0;
+    while i < allowed.len() {
+        let b = allowed[i] as usize;
+        mask[b >> 6] |= 1u64 << (b & 63);
+        i += 1;
+    }
+    mask
+};
+
+#[inline]
+fn is_valid_tool_name_byte(b: u8) -> bool {
+    (b < 128) && ((VALID_TOOL_NAME_MASK[(b >> 6) as usize] >> (b & 63)) & 1 != 0)
+}
+
+#[inline]
+fn is_valid_tool_name_chunk(chunk: [u8; 8]) -> bool {
+    const HI_MASK: u64 = 0x8080_8080_8080_8080;
+
+    let w = u64::from_ne_bytes(chunk);
+    // High bit must be clear in every lane (pure ASCII), which also guarantees
+    // the additions below never carry across byte lanes for lo >= 45.
+    if (w & HI_MASK) != 0 {
+        return false;
+    }
+
+    #[inline]
+    fn in_range(w: u64, lo: u8, hi: u8) -> u64 {
+        let ge_lo = w.wrapping_add((0x80 - lo as u64) * 0x0101_0101_0101_0101);
+        let le_hi = !w.wrapping_add((0x7f - hi as u64) * 0x0101_0101_0101_0101);
+        ge_lo & le_hi & HI_MASK
+    }
+
+    #[inline]
+    fn eq_byte(w: u64, b: u8) -> u64 {
+        let x = w ^ ((b as u64) * 0x0101_0101_0101_0101);
+        x.wrapping_sub(0x0101_0101_0101_0101) & !x & HI_MASK
+    }
+
+    let valid = in_range(w, b'0', b'9')
+        | in_range(w, b'A', b'Z')
+        | in_range(w, b'a', b'z')
+        | eq_byte(w, b'_')
+        | eq_byte(w, b'-')
+        | eq_byte(w, b'.');
+    valid == HI_MASK
+}
+
+#[inline]
+fn is_all_valid_tool_name_bytes(bytes: &[u8]) -> bool {
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        if !is_valid_tool_name_chunk(chunk.try_into().expect("8-byte chunk")) {
+            return false;
+        }
+    }
+    for &b in chunks.remainder() {
+        if !is_valid_tool_name_byte(b) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Result of tool name validation containing validation status and warnings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ToolNameValidationResult {
@@ -26,8 +93,6 @@ impl ToolNameValidationResult {
 
 /// Validates a tool name according to the SEP specification.
 fn validate_tool_name(name: &str) -> ToolNameValidationResult {
-    let mut warnings = Vec::new();
-
     // Check length
     if name.is_empty() {
         return ToolNameValidationResult::new(false, vec!["Tool name cannot be empty".to_string()]);
@@ -43,44 +108,51 @@ fn validate_tool_name(name: &str) -> ToolNameValidationResult {
         );
     }
 
+    // Fast path: 8-byte SWAR + tail ASCII bitmask check with zero heap allocations when
+    // the name is valid and has no leading/trailing dash or dot warnings.
+    let bytes = name.as_bytes();
+    let all_valid = is_all_valid_tool_name_bytes(bytes);
+    if all_valid
+        && !matches!(bytes[0], b'-' | b'.')
+        && !matches!(bytes[bytes.len() - 1], b'-' | b'.')
+    {
+        return ToolNameValidationResult::new(true, Vec::new());
+    }
+
+    let mut warnings = Vec::new();
+
     // Check for specific problematic patterns (these are warnings, not validation failures)
-    if name.contains(' ') {
+    if bytes.contains(&b' ') {
         warnings.push("Tool name contains spaces, which may cause parsing issues".to_string());
     }
 
-    if name.contains(',') {
+    if bytes.contains(&b',') {
         warnings.push("Tool name contains commas, which may cause parsing issues".to_string());
     }
 
     // Check for potentially confusing patterns (leading/trailing dashes, dots, slashes)
-    if name.starts_with('-') || name.ends_with('-') {
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
         warnings.push(
             "Tool name starts or ends with a dash, which may cause parsing issues in some contexts"
                 .to_string(),
         );
     }
 
-    if name.starts_with('.') || name.ends_with('.') {
+    if bytes[0] == b'.' || bytes[bytes.len() - 1] == b'.' {
         warnings.push(
             "Tool name starts or ends with a dot, which may cause parsing issues in some contexts"
                 .to_string(),
         );
     }
 
-    // Check for invalid characters
-    let mut invalid_chars = HashSet::new();
-    let valid_chars: HashSet<char> =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
-            .chars()
-            .collect();
-
-    for ch in name.chars() {
-        if !valid_chars.contains(&ch) {
-            invalid_chars.insert(ch);
+    if !all_valid {
+        let mut invalid_chars = HashSet::new();
+        for ch in name.chars() {
+            if !ch.is_ascii() || !is_valid_tool_name_byte(ch as u8) {
+                invalid_chars.insert(ch);
+            }
         }
-    }
 
-    if !invalid_chars.is_empty() {
         let invalid_chars_list: Vec<String> =
             invalid_chars.iter().map(|c| format!("\"{}\"", c)).collect();
         warnings.push(format!(
@@ -93,15 +165,6 @@ fn validate_tool_name(name: &str) -> ToolNameValidationResult {
         );
 
         return ToolNameValidationResult::new(false, warnings);
-    }
-
-    // Verify the pattern matches (double check with character-by-character validation)
-    // We've already validated characters above, just need to verify length is within bounds
-    if name.is_empty() || name.len() > 128 {
-        return ToolNameValidationResult::new(
-            false,
-            vec!["Tool name length must be between 1 and 128 characters".to_string()],
-        );
     }
 
     ToolNameValidationResult::new(true, warnings)
@@ -257,5 +320,73 @@ mod tests {
         let name = "a".repeat(128);
         let result = validate_tool_name(&name);
         assert!(result.is_valid);
+    }
+
+    #[test]
+    fn test_ascii_and_utf8_validation_exhaustive() {
+        let allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+        for byte in 0u8..=255 {
+            for lane in 0..8usize {
+                let mut chunk = *b"aaaaaaaa";
+                chunk[lane] = byte;
+                assert_eq!(
+                    is_all_valid_tool_name_bytes(&chunk),
+                    is_valid_tool_name_byte(byte),
+                    "SWAR mismatch for byte {byte:#04x} at lane {lane}"
+                );
+            }
+        }
+        for byte in 0u8..=127 {
+            let ch = byte as char;
+            let name = format!("a{ch}b");
+            let result = validate_tool_name(&name);
+            let expected_valid = allowed.contains(ch);
+            assert_eq!(
+                result.is_valid, expected_valid,
+                "ASCII byte {byte} ({ch:?}) mismatch"
+            );
+            if expected_valid {
+                assert!(result.warnings.is_empty());
+            } else {
+                assert!(
+                    result
+                        .warnings
+                        .iter()
+                        .any(|w| w.contains("contains invalid characters"))
+                );
+            }
+        }
+
+        // Non-ASCII multi-byte characters must be rejected and reported.
+        let unicode = validate_tool_name("tool-名称");
+        assert!(!unicode.is_valid);
+        assert!(
+            unicode
+                .warnings
+                .iter()
+                .any(|w| w.contains("\"名\"") && w.contains("\"称\""))
+        );
+
+        // Leading and trailing warnings apply to both single-char and multi-char names.
+        let both = validate_tool_name("-.");
+        assert!(both.is_valid);
+        assert!(
+            both.warnings
+                .iter()
+                .any(|w| w.contains("starts or ends with a dash"))
+        );
+        assert!(
+            both.warnings
+                .iter()
+                .any(|w| w.contains("starts or ends with a dot"))
+        );
+        for (name, expected) in [
+            ("-", "starts or ends with a dash"),
+            (".", "starts or ends with a dot"),
+        ] {
+            let res = validate_tool_name(name);
+            assert!(res.is_valid);
+            assert!(res.warnings.iter().any(|w| w.contains(expected)));
+        }
     }
 }

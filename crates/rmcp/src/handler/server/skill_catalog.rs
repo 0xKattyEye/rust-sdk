@@ -88,6 +88,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    hash::{BuildHasher, Hasher},
     io::{self, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError, RwLock},
@@ -198,12 +199,13 @@ impl SkillCatalog {
 
     /// The answer to `skills/get`; `-32602` when no skill has that URI.
     pub fn get_skill(&self, uri: &str) -> Result<GetSkillResult, McpError> {
-        self.current()
+        let snapshot = self.current();
+        let idx = snapshot
             .skills
-            .iter()
-            .find(|skill| skill.uri == uri)
-            .map(|skill| GetSkillResult::new(skill.clone()))
-            .ok_or_else(|| McpError::invalid_params(format!("unknown skill {uri}"), None))
+            .binary_search_by(|skill| skill.uri.as_str().cmp(uri))
+            .ok()
+            .ok_or_else(|| McpError::invalid_params(format!("unknown skill {uri}"), None))?;
+        Ok(GetSkillResult::new(snapshot.skills[idx].clone()))
     }
 
     /// The `SKILL.md` of every skill, for `resources/list`.
@@ -216,15 +218,9 @@ impl SkillCatalog {
     pub fn read_resource(&self, uri: &str) -> Option<ReadResourceResult> {
         let snapshot = self.current();
         let file = snapshot.files.get(uri)?;
-        let text = file
-            .mime_type
-            .is_some_and(is_textual)
-            .then_some(&file.bytes)
-            .filter(|bytes| !bytes.contains(&0))
-            .and_then(|bytes| std::str::from_utf8(bytes).ok());
-        let contents = match text {
-            Some(text) => ResourceContents::text(text, uri),
-            None => ResourceContents::blob(BASE64_STANDARD.encode(&file.bytes), uri),
+        let contents = match &file.content {
+            CatalogContent::Text(text) => ResourceContents::text(text.clone(), uri),
+            CatalogContent::Blob(blob) => ResourceContents::blob(blob.clone(), uri),
         };
         let contents = match file.mime_type {
             Some(mime_type) => contents.with_mime_type(mime_type),
@@ -254,19 +250,88 @@ impl SkillCatalog {
     }
 }
 
+#[derive(Default)]
+struct FastStrBuildHasher;
+
+struct FastStrHasher(u64);
+
+const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl Hasher for FastStrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_ne_bytes(chunk.try_into().expect("8-byte chunk"));
+            h = (h.rotate_left(5) ^ word).wrapping_mul(FAST_HASH_K);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FAST_HASH_K);
+        }
+        self.0 = h;
+    }
+}
+
+impl BuildHasher for FastStrBuildHasher {
+    type Hasher = FastStrHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastStrHasher(0)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Snapshot {
     skills: Vec<Skill>,
     /// The `SKILL.md` resource of each skill, for `resources/list`.
     listed: Vec<Resource>,
-    files: HashMap<String, CatalogFile>,
-    directories: HashMap<String, Vec<Resource>>,
+    files: HashMap<String, CatalogFile, FastStrBuildHasher>,
+    directories: HashMap<String, Vec<Resource>, FastStrBuildHasher>,
+}
+
+#[derive(Debug)]
+enum CatalogContent {
+    /// Validated UTF-8 text without NUL bytes, served directly as `ResourceContents::text`.
+    Text(String),
+    /// Pre-encoded standard base64 for binary or non-textual files.
+    Blob(String),
 }
 
 #[derive(Debug)]
 struct CatalogFile {
-    bytes: Arc<[u8]>,
+    content: CatalogContent,
+    byte_len: usize,
     mime_type: Option<&'static str>,
+}
+
+impl CatalogFile {
+    fn from_bytes(path: &str, bytes: &[u8]) -> Self {
+        let mime_type = mime_type_of(path);
+        let content = if mime_type.is_some_and(is_textual)
+            && !bytes.contains(&0)
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            CatalogContent::Text(text.to_owned())
+        } else {
+            CatalogContent::Blob(BASE64_STANDARD.encode(bytes))
+        };
+        Self {
+            content,
+            byte_len: bytes.len(),
+            mime_type,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.byte_len
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,9 +439,8 @@ impl Snapshot {
                         snapshot
                             .files
                             .entry(uri_of(&entry.path))
-                            .or_insert_with(|| CatalogFile {
-                                bytes: Arc::clone(&bytes_of[entry.path.as_str()]),
-                                mime_type: mime_type_of(&entry.path),
+                            .or_insert_with(|| {
+                                CatalogFile::from_bytes(&entry.path, &bytes_of[entry.path.as_str()])
                             });
                     }
                     Kind::Unsupported => {}
@@ -405,14 +469,17 @@ impl Snapshot {
     }
 }
 
-fn directory_child(entry: &Entry, files: &HashMap<String, CatalogFile>) -> Option<Resource> {
+fn directory_child(
+    entry: &Entry,
+    files: &HashMap<String, CatalogFile, FastStrBuildHasher>,
+) -> Option<Resource> {
     let uri = uri_of(&entry.path);
     let name = file_name(&entry.path);
     match entry.kind {
         Kind::Directory => Some(Resource::new(uri, name).with_mime_type(DIRECTORY_MIME_TYPE)),
         Kind::File => {
             let file = files.get(&uri)?;
-            let mut resource = Resource::new(uri, name).with_size(file.bytes.len() as u64);
+            let mut resource = Resource::new(uri, name).with_size(file.len() as u64);
             resource.mime_type = file.mime_type.map(Into::into);
             Some(resource)
         }
@@ -701,12 +768,16 @@ fn file_name(path: &str) -> &str {
 }
 
 fn uri_of(path: &str) -> String {
-    let mut uri = String::from(URI_SCHEME);
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut uri = String::with_capacity(URI_SCHEME.len() + path.len());
+    uri.push_str(URI_SCHEME);
     for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
             uri.push(byte as char);
         } else {
-            uri.push_str(&format!("%{byte:02X}"));
+            uri.push('%');
+            uri.push(HEX[(byte >> 4) as usize] as char);
+            uri.push(HEX[(byte & 0x0f) as usize] as char);
         }
     }
     uri
@@ -729,34 +800,52 @@ fn is_textual(mime_type: &str) -> bool {
 
 /// `None` for an unknown extension, so `mimeType` is omitted.
 fn mime_type_of(path: &str) -> Option<&'static str> {
-    let extension = file_name(path)
-        .rsplit_once('.')
-        .map(|(_, extension)| extension.to_ascii_lowercase());
-    let mime_type = match extension.as_deref() {
-        Some("md" | "markdown") => MARKDOWN_MIME_TYPE,
-        Some("txt") => "text/plain",
-        Some("html" | "htm") => "text/html",
-        Some("css") => "text/css",
-        Some("csv") => "text/csv",
-        Some("xml") => "application/xml",
-        Some("json") => "application/json",
-        Some("yaml" | "yml") => "application/yaml",
-        Some("toml") => "application/toml",
-        Some("js" | "mjs") => "text/javascript",
-        Some("ts") => "text/x-typescript",
-        Some("py") => "text/x-python",
-        Some("rs") => "text/x-rust",
-        Some("sh") => "application/x-sh",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("svg") => "image/svg+xml",
-        Some("webp") => "image/webp",
-        Some("pdf") => "application/pdf",
-        Some("zip") => "application/zip",
-        _ => return None,
-    };
-    Some(mime_type)
+    let (_, ext) = file_name(path).rsplit_once('.')?;
+    if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+        Some(MARKDOWN_MIME_TYPE)
+    } else if ext.eq_ignore_ascii_case("txt") {
+        Some("text/plain")
+    } else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+        Some("text/html")
+    } else if ext.eq_ignore_ascii_case("css") {
+        Some("text/css")
+    } else if ext.eq_ignore_ascii_case("csv") {
+        Some("text/csv")
+    } else if ext.eq_ignore_ascii_case("xml") {
+        Some("application/xml")
+    } else if ext.eq_ignore_ascii_case("json") {
+        Some("application/json")
+    } else if ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml") {
+        Some("application/yaml")
+    } else if ext.eq_ignore_ascii_case("toml") {
+        Some("application/toml")
+    } else if ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs") {
+        Some("text/javascript")
+    } else if ext.eq_ignore_ascii_case("ts") {
+        Some("text/x-typescript")
+    } else if ext.eq_ignore_ascii_case("py") {
+        Some("text/x-python")
+    } else if ext.eq_ignore_ascii_case("rs") {
+        Some("text/x-rust")
+    } else if ext.eq_ignore_ascii_case("sh") {
+        Some("application/x-sh")
+    } else if ext.eq_ignore_ascii_case("png") {
+        Some("image/png")
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some("image/jpeg")
+    } else if ext.eq_ignore_ascii_case("gif") {
+        Some("image/gif")
+    } else if ext.eq_ignore_ascii_case("svg") {
+        Some("image/svg+xml")
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Some("image/webp")
+    } else if ext.eq_ignore_ascii_case("pdf") {
+        Some("application/pdf")
+    } else if ext.eq_ignore_ascii_case("zip") {
+        Some("application/zip")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -859,9 +948,75 @@ mod tests {
             ["healthy"]
         );
         assert!(!after.files.contains_key("skill://parent/child/asset.txt"));
-        assert_eq!(
-            after.files["skill://healthy/news.txt"].bytes.as_ref(),
-            b"updated news"
+        assert!(matches!(
+            &after.files["skill://healthy/news.txt"].content,
+            CatalogContent::Text(text) if text == "updated news"
+        ));
+    }
+
+    #[test]
+    fn catalog_serves_text_binary_and_nul_files_via_binary_search_and_preclassified_content() {
+        let root = tempfile::tempdir().unwrap();
+        for idx in 0..8 {
+            let name = format!("skill-{idx:02}");
+            let dir = root.path().join(&name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(
+                dir.join(SKILL_MD),
+                format!("---\nname: {name}\ndescription: Example {idx}\n---\n# {name}\n"),
+            )
+            .unwrap();
+        }
+        let first = root.path().join("skill-00");
+        std::fs::write(first.join("note.txt"), "hello utf8 world").unwrap();
+        std::fs::write(first.join("nul.txt"), b"abc\0def").unwrap();
+        std::fs::write(first.join("invalid.txt"), b"\xff\xfe\xfd").unwrap();
+        std::fs::write(first.join("img.bin"), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]).unwrap();
+
+        let catalog = SkillCatalog::from_dir(root.path()).unwrap();
+
+        // All skills sorted and reachable via get_skill, unknown skill rejected.
+        assert!(catalog.get_skill("skill://skill-00/SKILL.md").is_ok());
+        assert!(catalog.get_skill("skill://skill-07/SKILL.md").is_ok());
+        assert!(catalog.get_skill("skill://missing/SKILL.md").is_err());
+
+        // Text file served as TextResourceContents.
+        let text_res = catalog.read_resource("skill://skill-00/note.txt").unwrap();
+        assert!(matches!(
+            &text_res.contents[0],
+            ResourceContents::TextResourceContents { text, mime_type, .. }
+                if text == "hello utf8 world" && mime_type.as_deref() == Some("text/plain")
+        ));
+
+        // Textual MIME containing NUL or invalid UTF-8 falls back to base64 BlobResourceContents.
+        let nul_res = catalog.read_resource("skill://skill-00/nul.txt").unwrap();
+        assert!(matches!(
+            &nul_res.contents[0],
+            ResourceContents::BlobResourceContents { blob, mime_type, .. }
+                if blob == &BASE64_STANDARD.encode(b"abc\0def")
+                    && mime_type.as_deref() == Some("text/plain")
+        ));
+        let invalid_res = catalog
+            .read_resource("skill://skill-00/invalid.txt")
+            .unwrap();
+        assert!(matches!(
+            &invalid_res.contents[0],
+            ResourceContents::BlobResourceContents { blob, mime_type, .. }
+                if blob == &BASE64_STANDARD.encode(b"\xff\xfe\xfd")
+                    && mime_type.as_deref() == Some("text/plain")
+        ));
+
+        // Binary file served as base64 BlobResourceContents and missing URI returns None.
+        let bin_res = catalog.read_resource("skill://skill-00/img.bin").unwrap();
+        assert!(matches!(
+            &bin_res.contents[0],
+            ResourceContents::BlobResourceContents { blob, .. }
+                if blob == &BASE64_STANDARD.encode([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a])
+        ));
+        assert!(
+            catalog
+                .read_resource("skill://skill-00/missing.bin")
+                .is_none()
         );
     }
 
