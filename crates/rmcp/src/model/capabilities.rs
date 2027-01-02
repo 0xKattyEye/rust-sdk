@@ -4,7 +4,11 @@ use std::marker::PhantomData;
 
 #[cfg(any(feature = "server", feature = "macros"))]
 use pastey::paste;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{MapAccess, Visitor},
+    ser::SerializeMap,
+};
 use serde_json::Value;
 
 use super::{JsonObject, SkillsCapability};
@@ -182,31 +186,195 @@ pub struct SamplingCapability {
 ///     .enable_experimental()
 ///     .build();
 /// ```
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct ClientCapabilities {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub experimental: Option<ExperimentalCapabilities>,
     /// Optional MCP extensions that the client supports (SEP-1724).
     /// Keys are extension identifiers (e.g., `"io.modelcontextprotocol/ui"`),
     /// values are per-extension settings objects. An empty object indicates
     /// support with no settings.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<ExtensionCapabilities>,
     /// Capability for filesystem roots (deprecated by SEP-2577).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub roots: Option<RootsCapabilities>,
     /// Capability for LLM sampling requests (SEP-1577, deprecated by SEP-2577).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sampling: Option<SamplingCapability>,
     /// Capability to handle elicitation requests from servers for interactive user input
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub elicitation: Option<ElicitationCapability>,
     /// Capabilities not modeled above. The schema leaves the set open, so they
     /// are kept as-is and survive a deserialize/serialize round trip.
-    #[serde(flatten)]
+    #[cfg_attr(feature = "schemars", schemars(flatten))]
     pub extra: JsonObject,
+}
+
+impl Serialize for ClientCapabilities {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let len = usize::from(self.experimental.is_some())
+            + usize::from(self.extensions.is_some())
+            + usize::from(self.roots.is_some())
+            + usize::from(self.sampling.is_some())
+            + usize::from(self.elicitation.is_some())
+            + self.extra.len();
+        let mut map = serializer.serialize_map(Some(len))?;
+        if let Some(experimental) = &self.experimental {
+            map.serialize_entry("experimental", experimental)?;
+        }
+        if let Some(extensions) = &self.extensions {
+            map.serialize_entry("extensions", extensions)?;
+        }
+        if let Some(roots) = &self.roots {
+            map.serialize_entry("roots", roots)?;
+        }
+        if let Some(sampling) = &self.sampling {
+            map.serialize_entry("sampling", sampling)?;
+        }
+        if let Some(elicitation) = &self.elicitation {
+            map.serialize_entry("elicitation", elicitation)?;
+        }
+        for (k, v) in &self.extra {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+mod client_capabilities_serde {
+    use super::*;
+
+    enum Field {
+        Experimental,
+        Extensions,
+        Roots,
+        Sampling,
+        Elicitation,
+        Other(String),
+    }
+
+    impl<'de> Deserialize<'de> for Field {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct FieldVisitor;
+
+            impl Visitor<'_> for FieldVisitor {
+                type Value = Field;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a client capability field name")
+                }
+
+                #[inline]
+                fn visit_str<E>(self, value: &str) -> Result<Field, E> {
+                    Ok(match value {
+                        "experimental" => Field::Experimental,
+                        "extensions" => Field::Extensions,
+                        "roots" => Field::Roots,
+                        "sampling" => Field::Sampling,
+                        "elicitation" => Field::Elicitation,
+                        _ => Field::Other(value.to_owned()),
+                    })
+                }
+
+                #[inline]
+                fn visit_string<E>(self, value: String) -> Result<Field, E> {
+                    Ok(match value.as_str() {
+                        "experimental" => Field::Experimental,
+                        "extensions" => Field::Extensions,
+                        "roots" => Field::Roots,
+                        "sampling" => Field::Sampling,
+                        "elicitation" => Field::Elicitation,
+                        _ => Field::Other(value),
+                    })
+                }
+            }
+
+            deserializer.deserialize_identifier(FieldVisitor)
+        }
+    }
+
+    pub(super) struct ClientCapabilitiesVisitor;
+
+    impl<'de> Visitor<'de> for ClientCapabilitiesVisitor {
+        type Value = ClientCapabilities;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("struct ClientCapabilities")
+        }
+
+        #[inline]
+        fn visit_map<A>(self, mut map: A) -> Result<ClientCapabilities, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut experimental: Option<ExperimentalCapabilities> = None;
+            let mut extensions: Option<ExtensionCapabilities> = None;
+            let mut roots: Option<RootsCapabilities> = None;
+            let mut sampling: Option<SamplingCapability> = None;
+            let mut elicitation: Option<ElicitationCapability> = None;
+            let mut extra = JsonObject::new();
+
+            while let Some(key) = map.next_key::<Field>()? {
+                match key {
+                    Field::Experimental => {
+                        if experimental.is_some() {
+                            return Err(serde::de::Error::duplicate_field("experimental"));
+                        }
+                        experimental = map.next_value()?;
+                    }
+                    Field::Extensions => {
+                        if extensions.is_some() {
+                            return Err(serde::de::Error::duplicate_field("extensions"));
+                        }
+                        extensions = map.next_value()?;
+                    }
+                    Field::Roots => {
+                        if roots.is_some() {
+                            return Err(serde::de::Error::duplicate_field("roots"));
+                        }
+                        roots = map.next_value()?;
+                    }
+                    Field::Sampling => {
+                        if sampling.is_some() {
+                            return Err(serde::de::Error::duplicate_field("sampling"));
+                        }
+                        sampling = map.next_value()?;
+                    }
+                    Field::Elicitation => {
+                        if elicitation.is_some() {
+                            return Err(serde::de::Error::duplicate_field("elicitation"));
+                        }
+                        elicitation = map.next_value()?;
+                    }
+                    Field::Other(k) => {
+                        extra.insert(k, map.next_value()?);
+                    }
+                }
+            }
+
+            Ok(ClientCapabilities {
+                experimental,
+                extensions,
+                roots,
+                sampling,
+                elicitation,
+                extra,
+            })
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ClientCapabilities {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(client_capabilities_serde::ClientCapabilitiesVisitor)
+    }
 }
 
 impl ClientCapabilities {
@@ -216,6 +384,94 @@ impl ClientCapabilities {
         self.extensions
             .as_ref()
             .is_some_and(|e| e.contains_key(super::TASKS_EXTENSION_ID))
+    }
+
+    /// Validates whether a raw JSON [`Value`] decodes as a [`ClientCapabilities`]
+    /// without allocating intermediate maps or strings.
+    pub(crate) fn is_valid_json_value(value: &Value) -> bool {
+        let Some(obj) = value.as_object() else {
+            return false;
+        };
+        for (k, v) in obj {
+            match k.as_str() {
+                "experimental" | "extensions" if !is_optional_map_of_json_objects(v) => {
+                    return false;
+                }
+                "roots" if !is_optional_roots_capability(v) => {
+                    return false;
+                }
+                "sampling" if !is_optional_sampling_capability(v) => {
+                    return false;
+                }
+                "elicitation" if !is_optional_elicitation_capability(v) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
+#[inline]
+fn is_optional_map_of_json_objects(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Object(map) => map.values().all(Value::is_object),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_optional_roots_capability(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Object(map) => {
+            matches!(
+                map.get("listChanged"),
+                None | Some(Value::Null | Value::Bool(_))
+            )
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_optional_sampling_capability(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Object(map) => {
+            map.get("tools")
+                .is_none_or(|t| matches!(t, Value::Null) || t.is_object())
+                && map
+                    .get("context")
+                    .is_none_or(|c| matches!(c, Value::Null) || c.is_object())
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_optional_elicitation_capability(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Object(map) => {
+            let form_ok = match map.get("form") {
+                None | Some(Value::Null) => true,
+                Some(Value::Object(form)) => matches!(
+                    form.get("schemaValidation"),
+                    None | Some(Value::Null | Value::Bool(_))
+                ),
+                Some(_) => false,
+            };
+            let url_ok = match map.get("url") {
+                None | Some(Value::Null) => true,
+                Some(Value::Object(_)) => true,
+                Some(_) => false,
+            };
+            form_ok && url_ok
+        }
+        _ => false,
     }
 }
 
@@ -231,34 +487,226 @@ impl ClientCapabilities {
 ///     .enable_tool_list_changed()
 ///     .build();
 /// ```
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schemars", schemars(rename_all = "camelCase"))]
 #[non_exhaustive]
 pub struct ServerCapabilities {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub experimental: Option<ExperimentalCapabilities>,
     /// Optional MCP extensions that the server supports (SEP-1724).
     /// Keys are extension identifiers (e.g., `"io.modelcontextprotocol/apps"`),
     /// values are per-extension settings objects. An empty object indicates
     /// support with no settings.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<ExtensionCapabilities>,
     /// Capability for server log message notifications (deprecated by SEP-2577).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub logging: Option<JsonObject>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub completions: Option<JsonObject>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub prompts: Option<PromptsCapability>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourcesCapability>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<ToolsCapability>,
     /// Capabilities not modeled above, such as `events`. The schema leaves the set
     /// open, so they are kept as-is and survive a deserialize/serialize round trip.
-    #[serde(flatten)]
+    #[cfg_attr(feature = "schemars", schemars(flatten))]
     pub extra: JsonObject,
+}
+
+impl Serialize for ServerCapabilities {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let len = usize::from(self.experimental.is_some())
+            + usize::from(self.extensions.is_some())
+            + usize::from(self.logging.is_some())
+            + usize::from(self.completions.is_some())
+            + usize::from(self.prompts.is_some())
+            + usize::from(self.resources.is_some())
+            + usize::from(self.tools.is_some())
+            + self.extra.len();
+        let mut map = serializer.serialize_map(Some(len))?;
+        if let Some(experimental) = &self.experimental {
+            map.serialize_entry("experimental", experimental)?;
+        }
+        if let Some(extensions) = &self.extensions {
+            map.serialize_entry("extensions", extensions)?;
+        }
+        if let Some(logging) = &self.logging {
+            map.serialize_entry("logging", logging)?;
+        }
+        if let Some(completions) = &self.completions {
+            map.serialize_entry("completions", completions)?;
+        }
+        if let Some(prompts) = &self.prompts {
+            map.serialize_entry("prompts", prompts)?;
+        }
+        if let Some(resources) = &self.resources {
+            map.serialize_entry("resources", resources)?;
+        }
+        if let Some(tools) = &self.tools {
+            map.serialize_entry("tools", tools)?;
+        }
+        for (k, v) in &self.extra {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+mod server_capabilities_serde {
+    use super::*;
+
+    enum Field {
+        Experimental,
+        Extensions,
+        Logging,
+        Completions,
+        Prompts,
+        Resources,
+        Tools,
+        Other(String),
+    }
+
+    impl<'de> Deserialize<'de> for Field {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct FieldVisitor;
+
+            impl Visitor<'_> for FieldVisitor {
+                type Value = Field;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a server capability field name")
+                }
+
+                #[inline]
+                fn visit_str<E>(self, value: &str) -> Result<Field, E> {
+                    Ok(match value {
+                        "experimental" => Field::Experimental,
+                        "extensions" => Field::Extensions,
+                        "logging" => Field::Logging,
+                        "completions" => Field::Completions,
+                        "prompts" => Field::Prompts,
+                        "resources" => Field::Resources,
+                        "tools" => Field::Tools,
+                        _ => Field::Other(value.to_owned()),
+                    })
+                }
+
+                #[inline]
+                fn visit_string<E>(self, value: String) -> Result<Field, E> {
+                    Ok(match value.as_str() {
+                        "experimental" => Field::Experimental,
+                        "extensions" => Field::Extensions,
+                        "logging" => Field::Logging,
+                        "completions" => Field::Completions,
+                        "prompts" => Field::Prompts,
+                        "resources" => Field::Resources,
+                        "tools" => Field::Tools,
+                        _ => Field::Other(value),
+                    })
+                }
+            }
+
+            deserializer.deserialize_identifier(FieldVisitor)
+        }
+    }
+
+    pub(super) struct ServerCapabilitiesVisitor;
+
+    impl<'de> Visitor<'de> for ServerCapabilitiesVisitor {
+        type Value = ServerCapabilities;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("struct ServerCapabilities")
+        }
+
+        #[inline]
+        fn visit_map<A>(self, mut map: A) -> Result<ServerCapabilities, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut experimental: Option<ExperimentalCapabilities> = None;
+            let mut extensions: Option<ExtensionCapabilities> = None;
+            let mut logging: Option<JsonObject> = None;
+            let mut completions: Option<JsonObject> = None;
+            let mut prompts: Option<PromptsCapability> = None;
+            let mut resources: Option<ResourcesCapability> = None;
+            let mut tools: Option<ToolsCapability> = None;
+            let mut extra = JsonObject::new();
+
+            while let Some(key) = map.next_key::<Field>()? {
+                match key {
+                    Field::Experimental => {
+                        if experimental.is_some() {
+                            return Err(serde::de::Error::duplicate_field("experimental"));
+                        }
+                        experimental = map.next_value()?;
+                    }
+                    Field::Extensions => {
+                        if extensions.is_some() {
+                            return Err(serde::de::Error::duplicate_field("extensions"));
+                        }
+                        extensions = map.next_value()?;
+                    }
+                    Field::Logging => {
+                        if logging.is_some() {
+                            return Err(serde::de::Error::duplicate_field("logging"));
+                        }
+                        logging = map.next_value()?;
+                    }
+                    Field::Completions => {
+                        if completions.is_some() {
+                            return Err(serde::de::Error::duplicate_field("completions"));
+                        }
+                        completions = map.next_value()?;
+                    }
+                    Field::Prompts => {
+                        if prompts.is_some() {
+                            return Err(serde::de::Error::duplicate_field("prompts"));
+                        }
+                        prompts = map.next_value()?;
+                    }
+                    Field::Resources => {
+                        if resources.is_some() {
+                            return Err(serde::de::Error::duplicate_field("resources"));
+                        }
+                        resources = map.next_value()?;
+                    }
+                    Field::Tools => {
+                        if tools.is_some() {
+                            return Err(serde::de::Error::duplicate_field("tools"));
+                        }
+                        tools = map.next_value()?;
+                    }
+                    Field::Other(k) => {
+                        extra.insert(k, map.next_value()?);
+                    }
+                }
+            }
+
+            Ok(ServerCapabilities {
+                experimental,
+                extensions,
+                logging,
+                completions,
+                prompts,
+                resources,
+                tools,
+                extra,
+            })
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ServerCapabilities {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(server_capabilities_serde::ServerCapabilitiesVisitor)
+    }
 }
 
 impl ServerCapabilities {
@@ -275,17 +723,29 @@ impl ServerCapabilities {
     /// Settings that do not parse count as declared with the defaults.
     pub fn skills(&self) -> Option<SkillsCapability> {
         let settings = self.extensions.as_ref()?.get(super::SKILLS_EXTENSION_ID)?;
-        Some(serde_json::from_value(Value::Object(settings.clone())).unwrap_or_default())
+        Some(SkillsCapability::deserialize(settings).unwrap_or_default())
     }
 
     /// Returns `true` if the skills extension (SEP-2640) is declared.
     pub fn supports_skills(&self) -> bool {
-        self.skills().is_some()
+        self.extensions
+            .as_ref()
+            .is_some_and(|e| e.contains_key(super::SKILLS_EXTENSION_ID))
     }
 
     /// Returns `true` if the server serves `resources/directory/read`.
     pub fn supports_directory_read(&self) -> bool {
-        self.skills().is_some_and(|skills| skills.directory_read)
+        let Some(settings) = self
+            .extensions
+            .as_ref()
+            .and_then(|e| e.get(super::SKILLS_EXTENSION_ID))
+        else {
+            return false;
+        };
+        settings
+            .get("directoryRead")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
     }
 }
 
@@ -820,5 +1280,96 @@ mod test {
             json["extensions"]["io.modelcontextprotocol/oauth-client-credentials"],
             serde_json::json!({})
         );
+    }
+
+    #[test]
+    fn client_and_server_capabilities_serde_edge_cases() {
+        // Null known fields decode as None and are omitted on serialize, not moved to extra.
+        let json = serde_json::json!({
+            "experimental": null,
+            "extensions": null,
+            "roots": null,
+            "sampling": null,
+            "elicitation": null,
+            "x-custom": { "nested": [1, 2, 3] }
+        });
+        let client: ClientCapabilities = serde_json::from_value(json.clone()).unwrap();
+        assert!(client.experimental.is_none());
+        assert!(client.extensions.is_none());
+        assert!(client.roots.is_none());
+        assert!(client.sampling.is_none());
+        assert!(client.elicitation.is_none());
+        assert_eq!(client.extra.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&client).unwrap(),
+            serde_json::json!({ "x-custom": { "nested": [1, 2, 3] } })
+        );
+
+        // Duplicate known fields are rejected, while duplicate unknown fields keep the last.
+        assert!(serde_json::from_str::<ClientCapabilities>(r#"{"roots":{},"roots":{}}"#).is_err());
+        assert!(serde_json::from_str::<ServerCapabilities>(r#"{"tools":{},"tools":{}}"#).is_err());
+        let dup_extra: ClientCapabilities = serde_json::from_str(r#"{"x-a":1,"x-a":2}"#).unwrap();
+        assert_eq!(dup_extra.extra["x-a"], serde_json::json!(2));
+
+        // Invalid known field types fail deserialization rather than falling into extra.
+        assert!(serde_json::from_str::<ClientCapabilities>(r#"{"roots":123}"#).is_err());
+        assert!(serde_json::from_str::<ServerCapabilities>(r#"{"prompts":"bad"}"#).is_err());
+    }
+
+    #[test]
+    fn client_capabilities_is_valid_json_value_matches_deserialize() {
+        let cases = [
+            serde_json::json!({}),
+            serde_json::json!({ "roots": { "listChanged": true } }),
+            serde_json::json!({ "roots": null }),
+            serde_json::json!({ "roots": { "listChanged": null } }),
+            serde_json::json!({ "roots": { "listChanged": "bad" } }),
+            serde_json::json!({ "roots": 123 }),
+            serde_json::json!({ "experimental": { "a": {} } }),
+            serde_json::json!({ "experimental": { "a": 123 } }),
+            serde_json::json!({ "extensions": { "io.example/ext": { "k": 1 } } }),
+            serde_json::json!({ "extensions": { "io.example/ext": true } }),
+            serde_json::json!({ "sampling": { "tools": {}, "context": {} } }),
+            serde_json::json!({ "sampling": { "tools": 1 } }),
+            serde_json::json!({ "sampling": { "context": [] } }),
+            serde_json::json!({ "elicitation": { "form": { "schemaValidation": true }, "url": {} } }),
+            serde_json::json!({ "elicitation": { "form": { "schemaValidation": "yes" } } }),
+            serde_json::json!({ "elicitation": { "url": 42 } }),
+            serde_json::json!({ "unknown": [1, "two", { "three": 3 }] }),
+            serde_json::json!("not-an-object"),
+            serde_json::json!(null),
+            serde_json::json!([1, 2, 3]),
+        ];
+
+        for case in cases {
+            let expected = ClientCapabilities::deserialize(&case).is_ok();
+            assert_eq!(
+                ClientCapabilities::is_valid_json_value(&case),
+                expected,
+                "validity mismatch for {case}"
+            );
+        }
+    }
+
+    #[cfg(feature = "schemars")]
+    #[test]
+    fn capabilities_json_schemas_preserve_expected_shape() {
+        let client_schema =
+            serde_json::to_value(schemars::schema_for!(ClientCapabilities)).unwrap();
+        assert_eq!(
+            client_schema["additionalProperties"],
+            serde_json::json!(true)
+        );
+        assert!(client_schema["properties"]["roots"].is_object());
+        assert!(client_schema["properties"]["elicitation"].is_object());
+
+        let server_schema =
+            serde_json::to_value(schemars::schema_for!(ServerCapabilities)).unwrap();
+        assert_eq!(
+            server_schema["additionalProperties"],
+            serde_json::json!(true)
+        );
+        assert!(server_schema["properties"]["tools"].is_object());
+        assert!(server_schema["properties"]["resources"].is_object());
     }
 }

@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use super::{
     ClientCapabilities, ClientNotification, ClientRequest, CustomNotification, CustomRequest,
-    Extensions, Implementation, JsonObject, JsonRpcMessage, LoggingLevel, ProgressToken,
-    ProtocolVersion, RequestId, ServerNotification, ServerRequest,
+    Extensions, Implementation, JsonObject, JsonRpcMessage, LoggingLevel, NumberOrString,
+    ProgressToken, ProtocolVersion, RequestId, ServerNotification, ServerRequest,
 };
 
 /// Access to the metadata carried by a message envelope's [`Extensions`].
@@ -266,8 +266,12 @@ impl MetaObject {
 
     /// Write a string-valued `_meta` field.
     fn set_str(&mut self, field: &str, value: impl Into<String>) {
-        self.0
-            .insert(field.to_string(), Value::String(value.into()));
+        let value = Value::String(value.into());
+        if let Some(existing) = self.0.get_mut(field) {
+            *existing = value;
+        } else {
+            self.0.insert(field.to_string(), value);
+        }
     }
 
     /// Get the W3C `traceparent` value (SEP-414), if present.
@@ -323,14 +327,44 @@ impl MetaObject {
         self.0.get(key).and_then(|value| T::deserialize(value).ok())
     }
 
+    fn insert_value(&mut self, key: &str, value: Value) {
+        if let Some(existing) = self.0.get_mut(key) {
+            *existing = value;
+        } else {
+            self.0.insert(key.to_string(), value);
+        }
+    }
+
     fn insert_serialized<T>(&mut self, key: &str, value: T)
     where
         T: Serialize,
     {
         let value = serde_json::to_value(value)
             .expect("MCP meta helper value should serialize to valid JSON");
-        self.0.insert(key.to_string(), value);
+        self.insert_value(key, value);
     }
+}
+
+#[inline]
+fn decode_number_or_string(value: &Value) -> Option<NumberOrString> {
+    match value {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(NumberOrString::Number(i))
+            } else if let Some(u) = n.as_u64().filter(|&u| u <= i64::MAX as u64) {
+                Some(NumberOrString::Number(u as i64))
+            } else {
+                NumberOrString::deserialize(value).ok()
+            }
+        }
+        Value::String(s) => Some(NumberOrString::String(std::sync::Arc::from(s.as_str()))),
+        _ => None,
+    }
+}
+
+#[inline]
+fn number_or_string_into_value(value: NumberOrString) -> Value {
+    value.into_json_value()
 }
 
 impl Deref for MetaObject {
@@ -437,23 +471,35 @@ impl RequestMetaObject {
 
     /// Get the progress token carried in `_meta`, if present and valid.
     pub fn get_progress_token(&self) -> Option<ProgressToken> {
-        self.0.decode_value(Self::PROGRESS_TOKEN_FIELD)
+        let value = self.0.0.get(Self::PROGRESS_TOKEN_FIELD)?;
+        decode_number_or_string(value).map(ProgressToken)
     }
 
     /// Set the progress token carried in `_meta`.
     pub fn set_progress_token(&mut self, token: ProgressToken) {
-        self.0.insert_serialized(Self::PROGRESS_TOKEN_FIELD, token);
+        self.0.insert_value(
+            Self::PROGRESS_TOKEN_FIELD,
+            number_or_string_into_value(token.0),
+        );
     }
 
     /// Get the MCP protocol version carried in `_meta`, if present and valid.
     pub fn protocol_version(&self) -> Option<ProtocolVersion> {
-        self.0.decode_value(Self::META_KEY_PROTOCOL_VERSION)
+        let s = self.0.0.get(Self::META_KEY_PROTOCOL_VERSION)?.as_str()?;
+        Some(match s {
+            "2026-07-28" => ProtocolVersion::V_2026_07_28,
+            "2025-11-25" => ProtocolVersion::V_2025_11_25,
+            "2025-06-18" => ProtocolVersion::V_2025_06_18,
+            "2025-03-26" => ProtocolVersion::V_2025_03_26,
+            "2024-11-05" => ProtocolVersion::V_2024_11_05,
+            _ => return ProtocolVersion::deserialize(Value::String(s.to_owned())).ok(),
+        })
     }
 
     /// Set the MCP protocol version carried in `_meta`.
     pub fn set_protocol_version(&mut self, protocol_version: ProtocolVersion) {
-        self.0.0.insert(
-            Self::META_KEY_PROTOCOL_VERSION.to_string(),
+        self.0.insert_value(
+            Self::META_KEY_PROTOCOL_VERSION,
             Value::String(protocol_version.to_string()),
         );
     }
@@ -481,14 +527,37 @@ impl RequestMetaObject {
     }
 
     /// Get the requested per-request log level carried in `_meta`, if present and valid.
+    #[allow(deprecated)]
     pub fn log_level(&self) -> Option<LoggingLevel> {
-        self.0.decode_value(Self::META_KEY_LOG_LEVEL)
+        let s = self.0.0.get(Self::META_KEY_LOG_LEVEL)?.as_str()?;
+        Some(match s {
+            "debug" => LoggingLevel::Debug,
+            "info" => LoggingLevel::Info,
+            "notice" => LoggingLevel::Notice,
+            "warning" => LoggingLevel::Warning,
+            "error" => LoggingLevel::Error,
+            "critical" => LoggingLevel::Critical,
+            "alert" => LoggingLevel::Alert,
+            "emergency" => LoggingLevel::Emergency,
+            _ => return None,
+        })
     }
 
     /// Set the requested per-request log level carried in `_meta`.
+    #[allow(deprecated)]
     pub fn set_log_level(&mut self, log_level: LoggingLevel) {
+        let s = match log_level {
+            LoggingLevel::Debug => "debug",
+            LoggingLevel::Info => "info",
+            LoggingLevel::Notice => "notice",
+            LoggingLevel::Warning => "warning",
+            LoggingLevel::Error => "error",
+            LoggingLevel::Critical => "critical",
+            LoggingLevel::Alert => "alert",
+            LoggingLevel::Emergency => "emergency",
+        };
         self.0
-            .insert_serialized(Self::META_KEY_LOG_LEVEL, log_level);
+            .insert_value(Self::META_KEY_LOG_LEVEL, Value::String(s.to_owned()));
     }
 
     /// Return the [`Self::DRAFT_REQUIRED_KEYS`] whose values are absent or
@@ -526,7 +595,12 @@ impl RequestMetaObject {
         if self.protocol_version().is_none() {
             missing.push(Self::META_KEY_PROTOCOL_VERSION);
         }
-        if self.client_capabilities().is_none() {
+        let caps_valid = self
+            .0
+            .0
+            .get(Self::META_KEY_CLIENT_CAPABILITIES)
+            .is_some_and(ClientCapabilities::is_valid_json_value);
+        if !caps_valid {
             missing.push(Self::META_KEY_CLIENT_CAPABILITIES);
         }
         missing
@@ -637,13 +711,16 @@ impl NotificationMetaObject {
     /// assert_eq!(meta.subscription_id(), Some(RequestId::Number(7)));
     /// ```
     pub fn subscription_id(&self) -> Option<RequestId> {
-        self.0.decode_value(Self::META_KEY_SUBSCRIPTION_ID)
+        let value = self.0.0.get(Self::META_KEY_SUBSCRIPTION_ID)?;
+        decode_number_or_string(value)
     }
 
     /// Set the subscription id carried in `_meta`.
     pub fn set_subscription_id(&mut self, subscription_id: RequestId) {
-        self.0
-            .insert_serialized(Self::META_KEY_SUBSCRIPTION_ID, subscription_id);
+        self.0.insert_value(
+            Self::META_KEY_SUBSCRIPTION_ID,
+            number_or_string_into_value(subscription_id),
+        );
     }
 
     /// Insert every entry of `other`, overwriting existing keys on conflict.
@@ -857,6 +934,103 @@ mod tests {
                 meta.missing_required_keys(&ProtocolVersion::V_2026_07_28)
                     .is_empty()
             );
+        }
+
+        #[test]
+        fn missing_required_keys_detects_nested_invalid_client_capabilities() {
+            let meta: RequestMetaObject = serde_json::from_value(serde_json::json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {
+                    "roots": { "listChanged": "not-a-bool" }
+                },
+            }))
+            .unwrap();
+            assert_eq!(
+                meta.missing_required_keys(&ProtocolVersion::V_2026_07_28),
+                vec![RequestMetaObject::META_KEY_CLIENT_CAPABILITIES]
+            );
+        }
+
+        #[test]
+        fn protocol_version_and_log_level_and_id_edge_cases() {
+            // Known and custom protocol versions
+            for ver in [
+                ProtocolVersion::V_2024_11_05,
+                ProtocolVersion::V_2025_03_26,
+                ProtocolVersion::V_2025_06_18,
+                ProtocolVersion::V_2025_11_25,
+                ProtocolVersion::V_2026_07_28,
+            ] {
+                let mut meta = RequestMetaObject::new();
+                meta.set_protocol_version(ver.clone());
+                assert_eq!(meta.protocol_version(), Some(ver));
+            }
+            let custom_meta: RequestMetaObject = serde_json::from_value(serde_json::json!({
+                "io.modelcontextprotocol/protocolVersion": "2099-01-01"
+            }))
+            .unwrap();
+            assert_eq!(
+                custom_meta.protocol_version().as_ref().map(|v| v.as_str()),
+                Some("2099-01-01")
+            );
+
+            // All LoggingLevel variants roundtrip and unknown values return None
+            #[allow(deprecated)]
+            for level in [
+                LoggingLevel::Debug,
+                LoggingLevel::Info,
+                LoggingLevel::Notice,
+                LoggingLevel::Warning,
+                LoggingLevel::Error,
+                LoggingLevel::Critical,
+                LoggingLevel::Alert,
+                LoggingLevel::Emergency,
+            ] {
+                let mut meta = RequestMetaObject::new();
+                meta.set_log_level(level);
+                assert_eq!(meta.log_level(), Some(level));
+            }
+            let bad_level: RequestMetaObject = serde_json::from_value(serde_json::json!({
+                "io.modelcontextprotocol/logLevel": "verbose"
+            }))
+            .unwrap();
+            assert_eq!(bad_level.log_level(), None);
+
+            // ProgressToken / SubscriptionId numeric, float-integral, overflow, string, invalid
+            let mut req_meta = RequestMetaObject::new();
+            req_meta.set_progress_token(ProgressToken(NumberOrString::Number(i64::MAX)));
+            assert_eq!(
+                req_meta.get_progress_token(),
+                Some(ProgressToken(NumberOrString::Number(i64::MAX)))
+            );
+            req_meta.set_progress_token(ProgressToken(NumberOrString::String("tok-1".into())));
+            assert_eq!(
+                req_meta.get_progress_token(),
+                Some(ProgressToken(NumberOrString::String("tok-1".into())))
+            );
+            // Overwrite existing key in place
+            req_meta.set_progress_token(ProgressToken(NumberOrString::Number(-7)));
+            assert_eq!(
+                req_meta.get_progress_token(),
+                Some(ProgressToken(NumberOrString::Number(-7)))
+            );
+
+            let float_int: RequestMetaObject = serde_json::from_value(serde_json::json!({
+                "progressToken": 42.0
+            }))
+            .unwrap();
+            assert_eq!(
+                float_int.get_progress_token(),
+                Some(ProgressToken(NumberOrString::Number(42)))
+            );
+            let float_frac: RequestMetaObject = serde_json::from_value(serde_json::json!({
+                "progressToken": 42.5
+            }))
+            .unwrap();
+            assert_eq!(float_frac.get_progress_token(), None);
+            let overflow: RequestMetaObject =
+                serde_json::from_str(r#"{"progressToken": 9223372036854775808}"#).unwrap();
+            assert_eq!(overflow.get_progress_token(), None);
         }
     }
 }
