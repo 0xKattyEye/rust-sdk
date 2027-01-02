@@ -917,92 +917,658 @@ impl<Req, Resp, Not> JsonRpcMessage<Req, Resp, Not> {
     }
 }
 
-enum JsonRpcMessageShape {
-    Request,
-    Response,
-    Notification,
-    Error,
-}
-
 const UNRECOGNIZED_MESSAGE: &str = "unrecognized JSON-RPC message";
 
-impl<'de> Deserialize<'de> for JsonRpcMessageShape {
+/// Deserializes an optional JSON-RPC `RequestId` directly without allocating
+/// an intermediate `serde_json::Value` for the common integer, string, and null
+/// forms, while still accepting `serde_json`'s `arbitrary_precision` number map.
+struct OptionalRequestId(Option<RequestId>);
+
+impl<'de> Deserialize<'de> for OptionalRequestId {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        struct ShapeVisitor;
+        struct OptionalRequestIdVisitor;
 
-        impl<'de> serde::de::Visitor<'de> for ShapeVisitor {
-            type Value = JsonRpcMessageShape;
+        impl<'de> serde::de::Visitor<'de> for OptionalRequestIdVisitor {
+            type Value = OptionalRequestId;
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("a JSON-RPC 2.0 message")
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON-RPC request id (integer, string, or null)")
             }
 
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                let (mut method, mut id, mut result, mut error) = (false, false, false, false);
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "method" => method = true,
-                        "id" => id = true,
-                        "result" => result = true,
-                        "error" => error = true,
-                        _ => {}
-                    }
-                    map.next_value::<serde::de::IgnoredAny>()?;
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptionalRequestId(None))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptionalRequestId(None))
+            }
+
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                RequestId::deserialize(deserializer).map(|id| OptionalRequestId(Some(id)))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OptionalRequestId(Some(NumberOrString::Number(v))))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                if v <= i64::MAX as u64 {
+                    Ok(OptionalRequestId(Some(NumberOrString::Number(v as i64))))
+                } else {
+                    Err(E::custom("Number too large for i64"))
                 }
-                JsonRpcMessageShape::classify_object_keys(method, id, result, error)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                integral_f64_to_i64(v)
+                    .map(|i| OptionalRequestId(Some(NumberOrString::Number(i))))
+                    .ok_or_else(|| E::custom("Expected an integer"))
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(OptionalRequestId(Some(NumberOrString::String(Arc::from(
+                    v,
+                )))))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptionalRequestId(Some(NumberOrString::String(Arc::from(
+                    v,
+                )))))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptionalRequestId(Some(NumberOrString::String(Arc::from(
+                    v,
+                )))))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Err(E::custom("Expect number or string"))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                _seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                Err(serde::de::Error::custom("Expect number or string"))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                // Preserve serde_json's `arbitrary_precision` representation where numbers
+                // deserialize through a single-entry map.
+                let value = Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                match value {
+                    Value::Number(n) => {
+                        let id = if let Some(i) = n.as_i64() {
+                            i
+                        } else if let Some(u) = n.as_u64() {
+                            if u <= i64::MAX as u64 {
+                                u as i64
+                            } else {
+                                return Err(serde::de::Error::custom("Number too large for i64"));
+                            }
+                        } else if let Some(i) = n.as_f64().and_then(integral_f64_to_i64) {
+                            i
+                        } else {
+                            return Err(serde::de::Error::custom("Expected an integer"));
+                        };
+                        Ok(OptionalRequestId(Some(NumberOrString::Number(id))))
+                    }
+                    Value::String(s) => {
+                        Ok(OptionalRequestId(Some(NumberOrString::String(s.into()))))
+                    }
+                    _ => Err(serde::de::Error::custom("Expect number or string")),
+                }
             }
         }
 
-        deserializer.deserialize_map(ShapeVisitor)
+        deserializer.deserialize_any(OptionalRequestIdVisitor)
     }
 }
 
-impl JsonRpcMessageShape {
-    fn classify_object_keys<E: serde::de::Error>(
-        method: bool,
-        id: bool,
-        result: bool,
-        error: bool,
-    ) -> Result<Self, E> {
-        match (method, id, result, error) {
-            (true, true, false, false) => Ok(Self::Request),
-            (true, false, false, false) => Ok(Self::Notification),
-            (false, _, true, false) => Ok(Self::Response),
-            (false, _, false, true) => Ok(Self::Error),
-            _ => Err(E::custom(UNRECOGNIZED_MESSAGE)),
-        }
-    }
+/// Borrowing value buffer for non-envelope fields (`method`, `params`, etc.) of
+/// JSON-RPC requests and notifications. Preserves `'de` string/byte borrows and
+/// `serde_json`'s `arbitrary_precision` number maps without allocating `String`s.
+enum BufferedFieldValue<'de> {
+    Null,
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    I128(i128),
+    U128(u128),
+    F64(f64),
+    Str(Cow<'de, str>),
+    Bytes(Cow<'de, [u8]>),
+    Seq(Vec<BufferedFieldValue<'de>>),
+    Map(Vec<(BufferedFieldValue<'de>, BufferedFieldValue<'de>)>),
 }
 
-struct ExpectedMessageShape<const SHAPE: u8>;
-
-impl<'de, const SHAPE: u8> Deserialize<'de> for ExpectedMessageShape<SHAPE> {
+impl<'de> Deserialize<'de> for BufferedFieldValue<'de> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        if JsonRpcMessageShape::deserialize(deserializer)? as u8 == SHAPE {
-            Ok(Self)
-        } else {
-            Err(serde::de::Error::custom(UNRECOGNIZED_MESSAGE))
+        struct BufferedFieldValueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for BufferedFieldValueVisitor {
+            type Value = BufferedFieldValue<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::Null)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::Null)
+            }
+
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                BufferedFieldValue::deserialize(deserializer)
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::I64(v))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::U64(v))
+            }
+
+            fn visit_i128<E>(self, v: i128) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::I128(v))
+            }
+
+            fn visit_u128<E>(self, v: u128) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::U128(v))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::F64(v))
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::Str(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::Str(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::Str(Cow::Owned(v)))
+            }
+
+            fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::Bytes(Cow::Borrowed(v)))
+            }
+
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::Bytes(Cow::Owned(v.to_vec())))
+            }
+
+            fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(BufferedFieldValue::Bytes(Cow::Owned(v)))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(16));
+                while let Some(item) = seq.next_element::<BufferedFieldValue<'de>>()? {
+                    items.push(item);
+                }
+                Ok(BufferedFieldValue::Seq(items))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0).min(16));
+                while let Some(entry) =
+                    map.next_entry::<BufferedFieldValue<'de>, BufferedFieldValue<'de>>()?
+                {
+                    entries.push(entry);
+                }
+                Ok(BufferedFieldValue::Map(entries))
+            }
         }
+
+        deserializer.deserialize_any(BufferedFieldValueVisitor)
+    }
+}
+
+struct BufferedSeqAccess<I> {
+    iter: I,
+}
+
+impl<'de, I> serde::de::SeqAccess<'de> for BufferedSeqAccess<I>
+where
+    I: Iterator<Item = BufferedFieldValue<'de>>,
+{
+    type Error = serde::de::value::Error;
+
+    fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+    where
+        T: serde::de::DeserializeSeed<'de>,
+    {
+        match self.iter.next() {
+            Some(value) => seed.deserialize(BufferedValueDeserializer(value)).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.iter.size_hint().0)
+    }
+}
+
+struct BufferedMapKeyDeserializer<'de>(BufferedFieldValue<'de>);
+
+impl<'de> serde::Deserializer<'de> for BufferedMapKeyDeserializer<'de> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            BufferedFieldValue::Str(Cow::Borrowed(s)) => visitor.visit_borrowed_str(s),
+            BufferedFieldValue::Str(Cow::Owned(s)) => visitor.visit_str(&s),
+            other => BufferedValueDeserializer(other).deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_str<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            BufferedFieldValue::Str(Cow::Borrowed(s)) => visitor.visit_borrowed_str(s),
+            BufferedFieldValue::Str(Cow::Owned(s)) => visitor.visit_str(&s),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_string<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_identifier<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum ignored_any
     }
 }
 
 #[derive(Deserialize)]
-struct ShapeCheckedMessage<T, const SHAPE: u8> {
-    // Check field presence without consuming the flattened payload. Serde's
-    // flatten buffer preserves borrows, including inside untagged wrappers.
-    #[serde(flatten)]
-    _shape: ExpectedMessageShape<SHAPE>,
-    #[serde(flatten)]
-    message: T,
+#[serde(transparent)]
+struct BorrowedCowStr<'a>(#[serde(borrow)] Cow<'a, str>);
+
+struct BufferedMapAccess<'de, I> {
+    iter: I,
+    pending_value: Option<BufferedFieldValue<'de>>,
+}
+
+impl<'de, I> serde::de::MapAccess<'de> for BufferedMapAccess<'de, I>
+where
+    I: Iterator<Item = (BufferedFieldValue<'de>, BufferedFieldValue<'de>)>,
+{
+    type Error = serde::de::value::Error;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where
+        K: serde::de::DeserializeSeed<'de>,
+    {
+        match self.iter.next() {
+            Some((key, value)) => {
+                self.pending_value = Some(value);
+                seed.deserialize(BufferedMapKeyDeserializer(key)).map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        let value = self
+            .pending_value
+            .take()
+            .ok_or_else(|| serde::de::Error::custom("value requested before key"))?;
+        seed.deserialize(BufferedValueDeserializer(value))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.iter.size_hint().0)
+    }
+}
+
+struct BufferedEnumAccess<'de> {
+    key: BufferedFieldValue<'de>,
+    value: BufferedFieldValue<'de>,
+}
+
+impl<'de> serde::de::EnumAccess<'de> for BufferedEnumAccess<'de> {
+    type Error = serde::de::value::Error;
+    type Variant = BufferedValueDeserializer<'de>;
+
+    fn variant_seed<V>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        let variant = seed.deserialize(BufferedMapKeyDeserializer(self.key))?;
+        Ok((variant, BufferedValueDeserializer(self.value)))
+    }
+}
+
+struct BufferedValueDeserializer<'de>(BufferedFieldValue<'de>);
+
+impl<'de> serde::de::VariantAccess<'de> for BufferedValueDeserializer<'de> {
+    type Error = serde::de::value::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T>(self, seed: T) -> Result<T::Value, Self::Error>
+    where
+        T: serde::de::DeserializeSeed<'de>,
+    {
+        seed.deserialize(self)
+    }
+
+    fn tuple_variant<V>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        serde::Deserializer::deserialize_seq(self, visitor)
+    }
+
+    fn struct_variant<V>(
+        self,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        serde::Deserializer::deserialize_map(self, visitor)
+    }
+}
+
+impl<'de> serde::de::IntoDeserializer<'de, serde::de::value::Error>
+    for BufferedValueDeserializer<'de>
+{
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+impl<'de> serde::Deserializer<'de> for BufferedValueDeserializer<'de> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            BufferedFieldValue::Null => visitor.visit_unit(),
+            BufferedFieldValue::Bool(v) => visitor.visit_bool(v),
+            BufferedFieldValue::I64(v) => visitor.visit_i64(v),
+            BufferedFieldValue::U64(v) => visitor.visit_u64(v),
+            BufferedFieldValue::I128(v) => visitor.visit_i128(v),
+            BufferedFieldValue::U128(v) => visitor.visit_u128(v),
+            BufferedFieldValue::F64(v) => visitor.visit_f64(v),
+            BufferedFieldValue::Str(Cow::Borrowed(s)) => visitor.visit_borrowed_str(s),
+            BufferedFieldValue::Str(Cow::Owned(s)) => visitor.visit_str(&s),
+            BufferedFieldValue::Bytes(Cow::Borrowed(b)) => visitor.visit_borrowed_bytes(b),
+            BufferedFieldValue::Bytes(Cow::Owned(b)) => visitor.visit_bytes(&b),
+            BufferedFieldValue::Seq(items) => visitor.visit_seq(BufferedSeqAccess {
+                iter: items.into_iter(),
+            }),
+            BufferedFieldValue::Map(entries) => visitor.visit_map(BufferedMapAccess {
+                iter: entries.into_iter(),
+                pending_value: None,
+            }),
+        }
+    }
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            BufferedFieldValue::Null => visitor.visit_none(),
+            _ => visitor.visit_some(self),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_ignored_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_unit()
+    }
+
+    fn deserialize_f32<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_f64(visitor)
+    }
+
+    fn deserialize_f64<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            BufferedFieldValue::I64(v) => visitor.visit_f64(v as f64),
+            BufferedFieldValue::U64(v) => visitor.visit_f64(v as f64),
+            BufferedFieldValue::I128(v) => visitor.visit_f64(v as f64),
+            BufferedFieldValue::U128(v) => visitor.visit_f64(v as f64),
+            BufferedFieldValue::F64(v) => visitor.visit_f64(v),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_char<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            BufferedFieldValue::Str(s) => {
+                let mut chars = s.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => visitor.visit_char(c),
+                    _ => Err(serde::de::Error::custom("expected a single character")),
+                }
+            }
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_str<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            BufferedFieldValue::Str(Cow::Borrowed(s)) => visitor.visit_borrowed_str(s),
+            BufferedFieldValue::Str(Cow::Owned(s)) => visitor.visit_str(&s),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_string<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_identifier<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_bytes<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            BufferedFieldValue::Bytes(Cow::Borrowed(b)) => visitor.visit_borrowed_bytes(b),
+            BufferedFieldValue::Bytes(Cow::Owned(b)) => visitor.visit_bytes(&b),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_byte_buf<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_bytes(visitor)
+    }
+
+    fn deserialize_unit<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            BufferedFieldValue::Null => visitor.visit_unit(),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_unit_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_unit(visitor)
+    }
+
+    fn deserialize_seq<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            BufferedFieldValue::Seq(items) => visitor.visit_seq(BufferedSeqAccess {
+                iter: items.into_iter(),
+            }),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_tuple<V: serde::de::Visitor<'de>>(
+        self,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_tuple_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_map<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            BufferedFieldValue::Map(entries) => visitor.visit_map(BufferedMapAccess {
+                iter: entries.into_iter(),
+                pending_value: None,
+            }),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_map(visitor)
+    }
+
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            BufferedFieldValue::Str(Cow::Borrowed(s)) => {
+                visitor.visit_enum(serde::de::value::BorrowedStrDeserializer::new(s))
+            }
+            BufferedFieldValue::Str(Cow::Owned(s)) => {
+                visitor.visit_enum(serde::de::value::StrDeserializer::new(&s))
+            }
+            BufferedFieldValue::Map(mut entries) if entries.len() == 1 => {
+                let (key, value) = entries.pop().expect("length checked");
+                visitor.visit_enum(BufferedEnumAccess { key, value })
+            }
+            _ => Err(serde::de::Error::custom("expected enum representation")),
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128
+    }
 }
 
 impl<'de, Req, Resp, Noti> serde::Deserialize<'de> for JsonRpcMessage<Req, Resp, Noti>
@@ -1015,48 +1581,134 @@ where
     where
         __D: serde::Deserializer<'de>,
     {
-        // A derived untagged enum silently drops a stray `result`/`error`
-        // (#1283). Check field presence before dispatching to a variant.
-        // Serde's buffer preserves borrowed payloads, including through outer
-        // untagged wrappers, without relying on serde_json's private protocol.
-        Self::from_buffered_deserializer(deserializer)
-    }
-}
+        struct JsonRpcMessageVisitor<Req, Resp, Noti>(
+            std::marker::PhantomData<fn() -> (Req, Resp, Noti)>,
+        );
 
-impl<'de, Req, Resp, Noti> JsonRpcMessage<Req, Resp, Noti>
-where
-    Req: Deserialize<'de>,
-    Resp: Deserialize<'de>,
-    Noti: Deserialize<'de>,
-{
-    fn from_buffered_deserializer<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(untagged, expecting = "unrecognized JSON-RPC message")]
-        enum Message<Req, Resp, Noti> {
-            Request(
-                ShapeCheckedMessage<JsonRpcRequest<Req>, { JsonRpcMessageShape::Request as u8 }>,
-            ),
-            Response(
-                ShapeCheckedMessage<JsonRpcResponse<Resp>, { JsonRpcMessageShape::Response as u8 }>,
-            ),
-            Notification(
-                ShapeCheckedMessage<
-                    JsonRpcNotification<Noti>,
-                    { JsonRpcMessageShape::Notification as u8 },
-                >,
-            ),
-            Error(ShapeCheckedMessage<JsonRpcError, { JsonRpcMessageShape::Error as u8 }>),
+        impl<'de, Req, Resp, Noti> serde::de::Visitor<'de> for JsonRpcMessageVisitor<Req, Resp, Noti>
+        where
+            Req: Deserialize<'de>,
+            Resp: Deserialize<'de>,
+            Noti: Deserialize<'de>,
+        {
+            type Value = JsonRpcMessage<Req, Resp, Noti>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON-RPC 2.0 message")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                use serde::de::Error as _;
+
+                let mut jsonrpc: Option<JsonRpcVersion2_0> = None;
+                let mut has_id = false;
+                let mut id: Option<RequestId> = None;
+                let mut has_method = false;
+                let mut result: Option<Resp> = None;
+                let mut error: Option<ErrorData> = None;
+                let mut extra: Vec<(Cow<'de, str>, BufferedFieldValue<'de>)> = Vec::new();
+
+                while let Some(BorrowedCowStr(key)) = map.next_key::<BorrowedCowStr<'de>>()? {
+                    match key.as_ref() {
+                        "jsonrpc" => {
+                            if jsonrpc.is_some() {
+                                return Err(A::Error::duplicate_field("jsonrpc"));
+                            }
+                            jsonrpc = Some(map.next_value::<JsonRpcVersion2_0>()?);
+                        }
+                        "id" => {
+                            if has_id {
+                                return Err(A::Error::duplicate_field("id"));
+                            }
+                            has_id = true;
+                            id = map.next_value::<OptionalRequestId>()?.0;
+                        }
+                        "result" => {
+                            if result.is_some() {
+                                return Err(A::Error::duplicate_field("result"));
+                            }
+                            result = Some(map.next_value::<Resp>()?);
+                        }
+                        "error" => {
+                            if error.is_some() {
+                                return Err(A::Error::duplicate_field("error"));
+                            }
+                            error = Some(map.next_value::<ErrorData>()?);
+                        }
+                        "method" => {
+                            has_method = true;
+                            extra.push((key, map.next_value::<BufferedFieldValue<'de>>()?));
+                        }
+                        _ => {
+                            extra.push((key, map.next_value::<BufferedFieldValue<'de>>()?));
+                        }
+                    }
+                }
+
+                let Some(jsonrpc) = jsonrpc else {
+                    return Err(A::Error::missing_field("jsonrpc"));
+                };
+
+                match (has_method, has_id, result, error) {
+                    (true, true, None, None) => {
+                        let Some(id) = id else {
+                            return Err(A::Error::custom(UNRECOGNIZED_MESSAGE));
+                        };
+                        let request = Req::deserialize(
+                            serde::de::value::MapAccessDeserializer::new(BufferedMapAccess {
+                                iter: extra
+                                    .into_iter()
+                                    .map(|(k, v)| (BufferedFieldValue::Str(k), v)),
+                                pending_value: None,
+                            }),
+                        )
+                        .map_err(serde::de::Error::custom)?;
+                        Ok(JsonRpcMessage::Request(JsonRpcRequest {
+                            jsonrpc,
+                            id,
+                            request,
+                        }))
+                    }
+                    (true, false, None, None) => {
+                        let notification = Noti::deserialize(
+                            serde::de::value::MapAccessDeserializer::new(BufferedMapAccess {
+                                iter: extra
+                                    .into_iter()
+                                    .map(|(k, v)| (BufferedFieldValue::Str(k), v)),
+                                pending_value: None,
+                            }),
+                        )
+                        .map_err(serde::de::Error::custom)?;
+                        Ok(JsonRpcMessage::Notification(JsonRpcNotification {
+                            jsonrpc,
+                            notification,
+                        }))
+                    }
+                    (false, _, Some(result), None) => {
+                        let Some(id) = id else {
+                            return Err(A::Error::custom(UNRECOGNIZED_MESSAGE));
+                        };
+                        Ok(JsonRpcMessage::Response(JsonRpcResponse {
+                            jsonrpc,
+                            id,
+                            result,
+                        }))
+                    }
+                    (false, _, None, Some(error)) => {
+                        Ok(JsonRpcMessage::Error(JsonRpcError { jsonrpc, id, error }))
+                    }
+                    _ => Err(A::Error::custom(UNRECOGNIZED_MESSAGE)),
+                }
+            }
         }
 
-        match Message::deserialize(deserializer)? {
-            Message::Request(checked) => Ok(Self::Request(checked.message)),
-            Message::Response(checked) => Ok(Self::Response(checked.message)),
-            Message::Notification(checked) => Ok(Self::Notification(checked.message)),
-            Message::Error(checked) => Ok(Self::Error(checked.message)),
-        }
+        // Single-pass envelope decoding: validates JSON-RPC 2.0 shape and rejects
+        // conflicting fields (#1283) without untagged trial-and-error or double scanning,
+        // while preserving borrowed payloads through outer untagged wrappers.
+        deserializer.deserialize_map(JsonRpcMessageVisitor(std::marker::PhantomData))
     }
 }
 
