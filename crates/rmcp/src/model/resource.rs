@@ -164,7 +164,7 @@ impl ResourceTemplate {
 }
 
 /// The contents of a specific resource or sub-resource.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Serialize, Clone, PartialEq)]
 #[serde(untagged)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[non_exhaustive]
@@ -187,6 +187,140 @@ pub enum ResourceContents {
         #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
         meta: Option<MetaObject>,
     },
+}
+
+impl<'de> Deserialize<'de> for ResourceContents {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+
+        struct FieldKey<'de>(std::borrow::Cow<'de, str>);
+
+        impl<'de> Deserialize<'de> for FieldKey<'de> {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct FieldKeyVisitor;
+                impl<'de> Visitor<'de> for FieldKeyVisitor {
+                    type Value = FieldKey<'de>;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a field name")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(FieldKey(std::borrow::Cow::Owned(v.to_owned())))
+                    }
+                    fn visit_borrowed_str<E: de::Error>(
+                        self,
+                        v: &'de str,
+                    ) -> Result<Self::Value, E> {
+                        Ok(FieldKey(std::borrow::Cow::Borrowed(v)))
+                    }
+                    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                        Ok(FieldKey(std::borrow::Cow::Owned(v)))
+                    }
+                }
+                deserializer.deserialize_identifier(FieldKeyVisitor)
+            }
+        }
+
+        struct ResourceContentsVisitor;
+
+        impl<'de> Visitor<'de> for ResourceContentsVisitor {
+            type Value = ResourceContents;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("ResourceContents")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut uri: Option<String> = None;
+                let mut mime_type: Option<String> = None;
+                let mut text: Option<String> = None;
+                let mut blob: Option<String> = None;
+                let mut meta: Option<MetaObject> = None;
+
+                while let Some(key) = map.next_key::<FieldKey<'de>>()? {
+                    match key.0.as_ref() {
+                        "uri" => {
+                            if uri.is_some() {
+                                return Err(de::Error::duplicate_field("uri"));
+                            }
+                            uri = Some(map.next_value()?);
+                        }
+                        "mimeType" => {
+                            if mime_type.is_some() {
+                                return Err(de::Error::duplicate_field("mimeType"));
+                            }
+                            mime_type = map.next_value()?;
+                        }
+                        "text" => {
+                            if text.is_some() {
+                                return Err(de::Error::duplicate_field("text"));
+                            }
+                            text = map.next_value()?;
+                        }
+                        "blob" => {
+                            if blob.is_some() {
+                                return Err(de::Error::duplicate_field("blob"));
+                            }
+                            blob = map.next_value()?;
+                        }
+                        "_meta" => {
+                            if meta.is_some() {
+                                return Err(de::Error::duplicate_field("_meta"));
+                            }
+                            meta = map.next_value()?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                // Preserve untagged enum precedence: `TextResourceContents` matches first
+                // when `text` is a non-null string; otherwise `BlobResourceContents`.
+                if let Some(text) = text {
+                    let uri = uri.ok_or_else(|| {
+                        de::Error::custom(
+                            "data did not match any variant of untagged enum ResourceContents",
+                        )
+                    })?;
+                    return Ok(ResourceContents::TextResourceContents {
+                        uri,
+                        mime_type,
+                        text,
+                        meta,
+                    });
+                }
+
+                if let Some(blob) = blob {
+                    let uri = uri.ok_or_else(|| {
+                        de::Error::custom(
+                            "data did not match any variant of untagged enum ResourceContents",
+                        )
+                    })?;
+                    return Ok(ResourceContents::BlobResourceContents {
+                        uri,
+                        mime_type,
+                        blob,
+                        meta,
+                    });
+                }
+
+                Err(de::Error::custom(
+                    "data did not match any variant of untagged enum ResourceContents",
+                ))
+            }
+        }
+
+        deserializer.deserialize_map(ResourceContentsVisitor)
+    }
 }
 
 impl ResourceContents {

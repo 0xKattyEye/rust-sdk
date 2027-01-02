@@ -207,19 +207,44 @@ impl Serialize for SkillResources {
 
 impl<'de> Deserialize<'de> for SkillResources {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Wire {
-            Files(Vec<SkillResource>),
-            Marker(String),
+        use serde::de::{self, Visitor};
+
+        struct SkillResourcesVisitor;
+
+        impl<'de> Visitor<'de> for SkillResourcesVisitor {
+            type Value = SkillResources;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a list of skill resources or \"dynamic\"")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value == DYNAMIC {
+                    Ok(SkillResources::Dynamic)
+                } else {
+                    Err(E::custom(format_args!(
+                        "expected a list of skill resources or \"{DYNAMIC}\", found \"{value}\""
+                    )))
+                }
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                self.visit_str(&value)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                let mut files = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+                while let Some(item) = seq.next_element::<SkillResource>()? {
+                    files.push(item);
+                }
+                Ok(SkillResources::Files(files))
+            }
         }
-        match Wire::deserialize(deserializer)? {
-            Wire::Files(files) => Ok(Self::Files(files)),
-            Wire::Marker(marker) if marker == DYNAMIC => Ok(Self::Dynamic),
-            Wire::Marker(marker) => Err(serde::de::Error::custom(format!(
-                "expected a list of skill resources or \"{DYNAMIC}\", found \"{marker}\""
-            ))),
-        }
+
+        deserializer.deserialize_any(SkillResourcesVisitor)
     }
 }
 
@@ -289,10 +314,17 @@ impl Skill {
         if !is_valid_skill_name(name) {
             return Err(SkillValidationError::InvalidName(name.to_owned()));
         }
-        if !percent_decode_str(encoded_name)
-            .decode_utf8()
-            .is_ok_and(|segment| segment.nfkc().eq(name.nfkc()))
+        let name_matches = if name.is_ascii()
+            && !encoded_name.as_bytes().contains(&b'%')
+            && encoded_name.is_ascii()
         {
+            encoded_name == name
+        } else {
+            percent_decode_str(encoded_name)
+                .decode_utf8()
+                .is_ok_and(|segment| segment.nfkc().eq(name.nfkc()))
+        };
+        if !name_matches {
             return Err(SkillValidationError::NameMismatch {
                 uri: self.uri.clone(),
                 name: self.frontmatter.name.clone(),
@@ -301,29 +333,100 @@ impl Skill {
         let SkillResources::Files(files) = &self.resources else {
             return Ok(());
         };
-        if !files.iter().any(|file| file.uri == self.uri) {
-            return Err(SkillValidationError::MissingSkillMd(self.uri.clone()));
-        }
-        let mut seen = std::collections::HashSet::with_capacity(files.len());
-        for file in files {
-            let Some(key) = manifest_resource_key(&self.uri, &file.uri) else {
+        let Some(skill_prefix) = self.uri.strip_suffix(SKILL_MD) else {
+            return Err(SkillValidationError::UriNotSkillMd(self.uri.clone()));
+        };
+        let root = normalize_percent_encoding(skill_prefix);
+
+        // Single-pass validation with one contiguous `(hash, key, index)` buffer sorted in
+        // place: avoids N per-file heap allocations and hash-table overhead while preserving
+        // exact error precedence in manifest order (`ResourceOutsideSkill` first, then the
+        // earliest of `DuplicateResource` or `MalformedDigest`, with `MissingSkillMd` taking
+        // precedence if `self.uri` did not appear verbatim).
+        let mut keys: Vec<(u64, Cow<'_, str>, usize)> = Vec::with_capacity(files.len());
+        let mut has_skill_md = false;
+        let mut first_malformed_idx: Option<usize> = None;
+        for (index, file) in files.iter().enumerate() {
+            if !has_skill_md && file.uri == self.uri {
+                has_skill_md = true;
+            }
+            let Some(key) = manifest_resource_key_cow(&root, &file.uri) else {
                 return Err(SkillValidationError::ResourceOutsideSkill {
                     uri: file.uri.clone(),
                     skill_uri: self.uri.clone(),
                 });
             };
-            if !seen.insert(key) {
-                return Err(SkillValidationError::DuplicateResource(file.uri.clone()));
-            }
-            if !is_sha256_digest(&file.digest) {
-                return Err(SkillValidationError::MalformedDigest {
-                    uri: file.uri.clone(),
-                    digest: file.digest.clone(),
-                });
+            let hash = hash_str(&key);
+            keys.push((hash, key, index));
+            if first_malformed_idx.is_none() && !is_sha256_digest(&file.digest) {
+                first_malformed_idx = Some(index);
             }
         }
-        Ok(())
+        if !has_skill_md {
+            return Err(SkillValidationError::MissingSkillMd(self.uri.clone()));
+        }
+        keys.sort_unstable_by(|(h1, k1, i1), (h2, k2, i2)| {
+            h1.cmp(h2).then_with(|| k1.cmp(k2)).then_with(|| i1.cmp(i2))
+        });
+        let mut first_dup_idx: Option<usize> = None;
+        for pair in keys.windows(2) {
+            if pair[0].1 == pair[1].1 {
+                let dup_idx = pair[1].2;
+                if first_dup_idx.is_none_or(|cur| dup_idx < cur) {
+                    first_dup_idx = Some(dup_idx);
+                }
+            }
+        }
+        match (first_dup_idx, first_malformed_idx) {
+            (Some(dup), Some(mal)) if mal < dup => {
+                let file = &files[mal];
+                Err(SkillValidationError::MalformedDigest {
+                    uri: file.uri.clone(),
+                    digest: file.digest.clone(),
+                })
+            }
+            (Some(dup), _) => Err(SkillValidationError::DuplicateResource(
+                files[dup].uri.clone(),
+            )),
+            (None, Some(mal)) => {
+                let file = &files[mal];
+                Err(SkillValidationError::MalformedDigest {
+                    uri: file.uri.clone(),
+                    digest: file.digest.clone(),
+                })
+            }
+            (None, None) => Ok(()),
+        }
     }
+}
+
+#[inline]
+fn hash_str(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    struct FastHasher(u64);
+    impl Hasher for FastHasher {
+        #[inline]
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        #[inline]
+        fn write(&mut self, bytes: &[u8]) {
+            const K: u64 = 0x517c_c1b7_2722_0a95;
+            let mut h = self.0;
+            let mut chunks = bytes.chunks_exact(8);
+            for chunk in &mut chunks {
+                let word = u64::from_ne_bytes(chunk.try_into().expect("8-byte chunk"));
+                h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            }
+            for &b in chunks.remainder() {
+                h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+            }
+            self.0 = h;
+        }
+    }
+    let mut h = FastHasher(0);
+    s.hash(&mut h);
+    h.finish()
 }
 
 /// File name of the skill entry point.
@@ -342,6 +445,28 @@ pub fn skill_name_from_uri(uri: &str) -> Option<&str> {
 /// Validate the NFKC form, as in the Agent Skills reference validator.
 /// Letters from scripts without case are valid in a skill name.
 fn is_valid_skill_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    // Every ASCII code point is invariant under NFKC normalization, and among ASCII
+    // bytes only `a..=z` are `LowercaseLetter` and `0..=9` are `DecimalNumber`.
+    if name.is_ascii() {
+        if name.len() > 64 {
+            return false;
+        }
+        let mut needs_alphanumeric = true;
+        for &b in name.as_bytes() {
+            if b.is_ascii_lowercase() || b.is_ascii_digit() {
+                needs_alphanumeric = false;
+            } else if b == b'-' && !needs_alphanumeric {
+                needs_alphanumeric = true;
+            } else {
+                return false;
+            }
+        }
+        return !needs_alphanumeric;
+    }
+
     let mut needs_alphanumeric = true;
     for (index, ch) in name.nfkc().enumerate() {
         if index >= 64 {
@@ -362,19 +487,45 @@ fn is_valid_skill_name(name: &str) -> bool {
 }
 
 /// Comparison key for a file under this skill's root. Reads use the advertised URI.
+#[cfg(test)]
 fn manifest_resource_key(skill_uri: &str, resource_uri: &str) -> Option<String> {
+    let root = normalize_percent_encoding(skill_uri.strip_suffix(SKILL_MD)?);
+    manifest_resource_key_cow(&root, resource_uri).map(Cow::into_owned)
+}
+
+fn manifest_resource_key_cow<'a>(root: &str, resource_uri: &'a str) -> Option<Cow<'a, str>> {
     // Keep the trailing slash to distinguish a child from a sibling whose
     // directory name merely starts with the skill's name, under any scheme.
-    let root = normalize_percent_encoding(skill_uri.strip_suffix(SKILL_MD)?);
-    let resource_uri = normalize_percent_encoding(resource_uri);
-    let relative = resource_uri.strip_prefix(&*root)?;
-    let (path, suffix) = relative.split_at(relative.find(['?', '#']).unwrap_or(relative.len()));
+    let normalized = normalize_percent_encoding(resource_uri);
+    let relative = normalized.strip_prefix(root)?;
+    let rel_len = relative.len();
+    let (path, suffix) = relative.split_at(relative.find(['?', '#']).unwrap_or(rel_len));
     let mut segments = path.split('/');
     // An empty or dot-segment leaf resolves to a directory.
     let file = segments.next_back()?;
     if matches!(file, "" | "." | "..") {
         return None;
     }
+
+    // Fast path: when there are no empty, `.`, or `..` directory segments (after an
+    // optional leading `/`), the slice of `resource_uri` is already canonical (zero alloc!).
+    let inner = path.strip_prefix('/').unwrap_or(path);
+    if !inner.is_empty() && !inner.split('/').any(|s| matches!(s, "" | "." | "..")) {
+        return Some(match normalized {
+            Cow::Borrowed(orig) => {
+                let start = orig.len() - rel_len;
+                Cow::Borrowed(&orig[start..])
+            }
+            Cow::Owned(mut owned) => {
+                let start = owned.len() - rel_len;
+                if start > 0 {
+                    owned.drain(..start);
+                }
+                Cow::Owned(owned)
+            }
+        });
+    }
+
     let mut resolved = Vec::new();
     for segment in segments {
         match segment {
@@ -388,7 +539,7 @@ fn manifest_resource_key(skill_uri: &str, resource_uri: &str) -> Option<String> 
     resolved.push(file);
     let mut key = resolved.join("/");
     key.push_str(suffix);
-    Some(key)
+    Some(Cow::Owned(key))
 }
 
 /// ASCII characters RFC 3986 never allows unencoded; non-ASCII is always encoded.
@@ -404,25 +555,89 @@ const NOT_IN_URI: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
+#[inline]
+fn is_disallowed_uri_byte(b: u8) -> bool {
+    !(0x20..0x7f).contains(&b)
+        || matches!(
+            b,
+            b' ' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+        )
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_unreserved_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
 // First percent-encode characters a URI cannot hold literally. Then apply
 // RFC 3986 §6.2.2: decode unreserved bytes and uppercase the other escapes,
 // keeping reserved delimiters encoded in the comparison key.
 fn normalize_percent_encoding(value: &str) -> Cow<'_, str> {
-    let encoded: Cow<'_, str> = utf8_percent_encode(value, NOT_IN_URI).into();
+    // Fast path: scan bytes once to detect disallowed bytes or `%XX` sequences
+    // that require normalization. Clean ASCII URIs return `Cow::Borrowed` with zero allocs.
+    let bytes = value.as_bytes();
+    let mut has_disallowed = false;
+    let mut needs_pct_rewrite = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_disallowed_uri_byte(b) {
+            has_disallowed = true;
+            break;
+        }
+        if b == b'%'
+            && let Some(&h1) = bytes.get(i + 1)
+            && let Some(&h2) = bytes.get(i + 2)
+            && let (Some(n1), Some(n2)) = (hex_nibble(h1), hex_nibble(h2))
+        {
+            let decoded = (n1 << 4) | n2;
+            if is_unreserved_byte(decoded) || h1.is_ascii_lowercase() || h2.is_ascii_lowercase() {
+                needs_pct_rewrite = true;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    if !has_disallowed && !needs_pct_rewrite {
+        return Cow::Borrowed(value);
+    }
+
+    let encoded: Cow<'_, str> = if has_disallowed {
+        utf8_percent_encode(value, NOT_IN_URI).into()
+    } else {
+        Cow::Borrowed(value)
+    };
     let Some((prefix, escaped)) = encoded.split_once('%') else {
         return encoded;
     };
-    let mut normalized = prefix.to_owned();
+    let mut normalized = String::with_capacity(encoded.len());
+    normalized.push_str(prefix);
     for part in escaped.split('%') {
         if let Some((hex, rest)) = part.split_at_checked(2)
-            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && let (Some(n1), Some(n2)) = (
+                hex.as_bytes().first().copied().and_then(hex_nibble),
+                hex.as_bytes().get(1).copied().and_then(hex_nibble),
+            )
         {
-            let byte = u8::from_str_radix(hex, 16).expect("two hex digits");
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            let byte = (n1 << 4) | n2;
+            if is_unreserved_byte(byte) {
                 normalized.push(char::from(byte));
             } else {
+                const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
                 normalized.push('%');
-                normalized.push_str(&hex.to_ascii_uppercase());
+                normalized.push(HEX_UPPER[n1 as usize] as char);
+                normalized.push(HEX_UPPER[n2 as usize] as char);
             }
             normalized.push_str(rest);
         } else {

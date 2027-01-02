@@ -42,8 +42,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    CallToolResult, CreateMessageRequest, CreateTaskResult, ElicitRequest, GetPromptResult,
-    ListRootsRequest, MetaObject, ReadResourceResult, ResultType, ServerResult,
+    CallToolResult, CreateMessageRequest, CreateMessageRequestMethod, CreateMessageRequestParams,
+    CreateTaskResult, ElicitRequest, ElicitRequestParams, ElicitationCreateRequestMethod,
+    Extensions, GetPromptResult, JsonObject, ListRootsRequest, ListRootsRequestMethod, MetaObject,
+    ReadResourceResult, RequestMetaObject, ResultType, ServerResult,
 };
 
 /// Default maximum number of MRTR rounds a high-level client call will drive.
@@ -59,7 +61,7 @@ pub const DEFAULT_MRTR_MAX_ROUNDS: usize = 10;
 /// are allowed. This is modeled as an untagged enum rather than a
 /// `ServerRequest` alias to prevent `PingRequest` or `CustomRequest` from
 /// being included.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[non_exhaustive]
@@ -72,13 +74,341 @@ pub enum InputRequest {
     ListRoots(ListRootsRequest),
 }
 
+impl<'de> Deserialize<'de> for InputRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+
+        use super::RequestParamsMeta;
+
+        #[derive(Clone, Copy)]
+        enum MethodKind {
+            CreateMessage,
+            Elicitation,
+            ListRoots,
+        }
+
+        impl<'de> Deserialize<'de> for MethodKind {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct MethodVisitor;
+
+                impl Visitor<'_> for MethodVisitor {
+                    type Value = MethodKind;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a supported server-initiated MCP request method")
+                    }
+
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        match v {
+                            "sampling/createMessage" => Ok(MethodKind::CreateMessage),
+                            "elicitation/create" => Ok(MethodKind::Elicitation),
+                            "roots/list" => Ok(MethodKind::ListRoots),
+                            _ => Err(E::custom(
+                                "data did not match any variant of untagged enum InputRequest",
+                            )),
+                        }
+                    }
+
+                    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                        self.visit_str(&v)
+                    }
+                }
+
+                deserializer.deserialize_str(MethodVisitor)
+            }
+        }
+
+        struct FieldKey<'de>(std::borrow::Cow<'de, str>);
+
+        impl<'de> Deserialize<'de> for FieldKey<'de> {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct FieldKeyVisitor;
+                impl<'de> Visitor<'de> for FieldKeyVisitor {
+                    type Value = FieldKey<'de>;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a field name")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(FieldKey(std::borrow::Cow::Owned(v.to_owned())))
+                    }
+                    fn visit_borrowed_str<E: de::Error>(
+                        self,
+                        v: &'de str,
+                    ) -> Result<Self::Value, E> {
+                        Ok(FieldKey(std::borrow::Cow::Borrowed(v)))
+                    }
+                    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                        Ok(FieldKey(std::borrow::Cow::Owned(v)))
+                    }
+                }
+                deserializer.deserialize_identifier(FieldKeyVisitor)
+            }
+        }
+
+        fn extensions_from_meta_object(
+            meta: Option<JsonObject>,
+        ) -> (Extensions, Option<MetaObject>) {
+            let mut extensions = Extensions::new();
+            if let Some(map) = meta {
+                extensions.insert(RequestMetaObject::from(map.clone()));
+                (extensions, Some(MetaObject(map)))
+            } else {
+                (extensions, None)
+            }
+        }
+
+        fn pop_meta_field(obj: &mut JsonObject) -> Result<Option<MetaObject>, serde_json::Error> {
+            match obj.remove("_meta") {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => serde_json::from_value(v).map(Some),
+            }
+        }
+
+        struct InputRequestVisitor;
+
+        impl<'de> Visitor<'de> for InputRequestVisitor {
+            type Value = InputRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("InputRequest")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut method: Option<MethodKind> = None;
+                let mut raw_params: Option<JsonObject> = None;
+
+                // Fast path: `"method"` is the first key (canonical wire format).
+                // Dispatches directly to the concrete variant without trying earlier variants.
+                if let Some(first_key) = map.next_key::<FieldKey<'de>>()? {
+                    if first_key.0.as_ref() == "method" {
+                        let kind: MethodKind = map.next_value()?;
+                        return match kind {
+                            MethodKind::CreateMessage => {
+                                let mut params: Option<CreateMessageRequestParams> = None;
+                                while let Some(key) = map.next_key::<FieldKey<'de>>()? {
+                                    if key.0.as_ref() == "params" {
+                                        if params.is_some() {
+                                            return Err(de::Error::duplicate_field("params"));
+                                        }
+                                        params = Some(map.next_value()?);
+                                    } else {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                                let params = params.ok_or_else(|| {
+                                    de::Error::custom(
+                                        "data did not match any variant of untagged enum InputRequest",
+                                    )
+                                })?;
+                                let mut extensions = Extensions::new();
+                                if let Some(meta) = params.meta.as_ref() {
+                                    extensions.insert(meta.clone());
+                                }
+                                Ok(InputRequest::CreateMessage(CreateMessageRequest {
+                                    method: CreateMessageRequestMethod,
+                                    params,
+                                    extensions,
+                                }))
+                            }
+                            MethodKind::Elicitation => {
+                                let mut params: Option<ElicitRequestParams> = None;
+                                while let Some(key) = map.next_key::<FieldKey<'de>>()? {
+                                    if key.0.as_ref() == "params" {
+                                        if params.is_some() {
+                                            return Err(de::Error::duplicate_field("params"));
+                                        }
+                                        params = Some(map.next_value()?);
+                                    } else {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                                let params = params.ok_or_else(|| {
+                                    de::Error::custom(
+                                        "data did not match any variant of untagged enum InputRequest",
+                                    )
+                                })?;
+                                let mut extensions = Extensions::new();
+                                if let Some(meta) = params.meta() {
+                                    extensions.insert(meta.clone());
+                                }
+                                Ok(InputRequest::Elicitation(ElicitRequest {
+                                    method: ElicitationCreateRequestMethod,
+                                    params,
+                                    extensions,
+                                }))
+                            }
+                            MethodKind::ListRoots => {
+                                while let Some(key) = map.next_key::<FieldKey<'de>>()? {
+                                    if key.0.as_ref() == "params" {
+                                        if raw_params.is_some() {
+                                            return Err(de::Error::duplicate_field("params"));
+                                        }
+                                        raw_params = map.next_value::<Option<JsonObject>>()?;
+                                    } else {
+                                        let _ = map.next_value::<IgnoredAny>()?;
+                                    }
+                                }
+                                let meta = raw_params
+                                    .and_then(|mut obj| obj.remove("_meta"))
+                                    .filter(|v| !v.is_null())
+                                    .and_then(|v| serde_json::from_value::<JsonObject>(v).ok());
+                                let (extensions, _) = extensions_from_meta_object(meta);
+                                Ok(InputRequest::ListRoots(ListRootsRequest {
+                                    method: ListRootsRequestMethod,
+                                    extensions,
+                                }))
+                            }
+                        };
+                    }
+                    // Out-of-order path: `"method"` was not the first key.
+                    if first_key.0.as_ref() == "params" {
+                        raw_params = map.next_value::<Option<JsonObject>>()?;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+
+                while let Some(key) = map.next_key::<FieldKey<'de>>()? {
+                    match key.0.as_ref() {
+                        "method" => {
+                            if method.is_some() {
+                                return Err(de::Error::duplicate_field("method"));
+                            }
+                            method = Some(map.next_value()?);
+                        }
+                        "params" => {
+                            if raw_params.is_some() {
+                                return Err(de::Error::duplicate_field("params"));
+                            }
+                            raw_params = map.next_value::<Option<JsonObject>>()?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let Some(method) = method else {
+                    return Err(de::Error::custom(
+                        "data did not match any variant of untagged enum InputRequest",
+                    ));
+                };
+
+                match method {
+                    MethodKind::CreateMessage => {
+                        let Some(mut obj) = raw_params else {
+                            return Err(de::Error::custom(
+                                "data did not match any variant of untagged enum InputRequest",
+                            ));
+                        };
+                        let legacy_meta = pop_meta_field(&mut obj).map_err(|_| {
+                            de::Error::custom(
+                                "data did not match any variant of untagged enum InputRequest",
+                            )
+                        })?;
+                        let mut params: CreateMessageRequestParams =
+                            serde_json::from_value(Value::Object(obj)).map_err(|_| {
+                                de::Error::custom(
+                                    "data did not match any variant of untagged enum InputRequest",
+                                )
+                            })?;
+                        let mut extensions = Extensions::new();
+                        if let Some(meta) = legacy_meta {
+                            if params.meta.is_none() {
+                                params.meta = Some(RequestMetaObject::from(meta.0.clone()));
+                            }
+                            extensions.insert(RequestMetaObject::from(meta.0));
+                        } else if let Some(meta) = params.meta.as_ref() {
+                            extensions.insert(meta.clone());
+                        }
+                        Ok(InputRequest::CreateMessage(CreateMessageRequest {
+                            method: CreateMessageRequestMethod,
+                            params,
+                            extensions,
+                        }))
+                    }
+                    MethodKind::Elicitation => {
+                        let Some(mut obj) = raw_params else {
+                            return Err(de::Error::custom(
+                                "data did not match any variant of untagged enum InputRequest",
+                            ));
+                        };
+                        let legacy_meta = pop_meta_field(&mut obj).map_err(|_| {
+                            de::Error::custom(
+                                "data did not match any variant of untagged enum InputRequest",
+                            )
+                        })?;
+                        let params: ElicitRequestParams =
+                            serde_json::from_value(Value::Object(obj)).map_err(|_| {
+                                de::Error::custom(
+                                    "data did not match any variant of untagged enum InputRequest",
+                                )
+                            })?;
+                        let mut extensions = Extensions::new();
+                        if let Some(meta) = legacy_meta {
+                            extensions.insert(RequestMetaObject::from(meta.0));
+                        } else if let Some(meta) = params.meta() {
+                            extensions.insert(meta.clone());
+                        }
+                        Ok(InputRequest::Elicitation(ElicitRequest {
+                            method: ElicitationCreateRequestMethod,
+                            params,
+                            extensions,
+                        }))
+                    }
+                    MethodKind::ListRoots => {
+                        let meta = raw_params
+                            .and_then(|mut obj| obj.remove("_meta"))
+                            .filter(|v| !v.is_null())
+                            .and_then(|v| serde_json::from_value::<JsonObject>(v).ok());
+                        let (extensions, _) = extensions_from_meta_object(meta);
+                        Ok(InputRequest::ListRoots(ListRootsRequest {
+                            method: ListRootsRequestMethod,
+                            extensions,
+                        }))
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_map(InputRequestVisitor)
+    }
+}
+
 // Wire-level equality: two `InputRequest`s are equal if they serialize to the
-// same JSON. The wrapped request envelopes do not implement `PartialEq`
-// structurally (they carry `Extensions`).
+// same JSON. Comparing typed fields and serialized metadata directly avoids
+// allocating two intermediate `serde_json::Value` trees on every comparison.
 impl PartialEq for InputRequest {
     fn eq(&self, other: &Self) -> bool {
-        match (serde_json::to_value(self), serde_json::to_value(other)) {
-            (Ok(a), Ok(b)) => a == b,
+        match (self, other) {
+            (Self::CreateMessage(a), Self::CreateMessage(b)) => {
+                a.params == b.params
+                    && a.extensions.get::<RequestMetaObject>()
+                        == b.extensions.get::<RequestMetaObject>()
+                    && a.extensions.get::<MetaObject>() == b.extensions.get::<MetaObject>()
+            }
+            (Self::Elicitation(a), Self::Elicitation(b)) => {
+                a.params == b.params
+                    && a.extensions.get::<RequestMetaObject>()
+                        == b.extensions.get::<RequestMetaObject>()
+                    && a.extensions.get::<MetaObject>() == b.extensions.get::<MetaObject>()
+            }
+            (Self::ListRoots(a), Self::ListRoots(b)) => {
+                a.extensions.get::<RequestMetaObject>() == b.extensions.get::<RequestMetaObject>()
+                    && a.extensions.get::<MetaObject>() == b.extensions.get::<MetaObject>()
+            }
             _ => false,
         }
     }
