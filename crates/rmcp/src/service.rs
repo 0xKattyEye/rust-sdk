@@ -657,16 +657,28 @@ impl<T, N> PeerState<T, N> {
             Err(poisoned) => poisoned.into_inner(),
         }
     }
+
+    fn subscription_channels_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, SubscriptionChannelMap<N>> {
+        match self.subscription_channels.write() {
+            Ok(channels) => channels,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
 }
 
-// Peer clones can outlive the service task, but must not keep its responders or
-// the map's backing allocation alive after shutdown (including task unwinding).
+// Peer clones can outlive the service task, but must not keep its responders,
+// subscription channels, or map backing allocations alive after shutdown
+// (including task unwinding).
 struct PendingResponsesGuard<T, N>(Arc<PeerState<T, N>>);
 
 impl<T, N> Drop for PendingResponsesGuard<T, N> {
     fn drop(&mut self) {
         let responses = std::mem::take(&mut *self.0.lock());
         drop(responses);
+        let channels = std::mem::take(&mut *self.0.subscription_channels_write());
+        drop(channels);
     }
 }
 
@@ -2782,6 +2794,70 @@ mod request_timeout_tests {
             handle.await_response().await,
             Err(ServiceError::Timeout { .. })
         ));
+    }
+
+    #[cfg(feature = "client")]
+    #[tokio::test(start_paused = true)]
+    async fn service_shutdown_clears_subscription_channels_while_peer_outlives_task() {
+        use crate::model::{SubscriptionsListenRequest, SubscriptionsListenRequestParams};
+
+        let (peer, outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let (io, remote) = tokio::io::duplex(65536);
+        let mut remote = BufReader::new(remote);
+        let running = serve_inner(
+            (),
+            io.into_transport(),
+            peer.clone(),
+            outbound,
+            Default::default(),
+            false,
+            CancellationToken::new(),
+        );
+        let request = SubscriptionsListenRequest::new(SubscriptionsListenRequestParams::new(
+            Default::default(),
+        ));
+        let (_handle, mut notifications) = peer
+            .send_subscription_request(request.into(), PeerRequestOptions::no_options(), 1)
+            .await
+            .unwrap();
+        let id = _handle.id.clone();
+        let mut line = String::new();
+        remote.read_line(&mut line).await.unwrap();
+        assert!(peer.subscription_sender(&id).is_some());
+        assert!(!notifications.is_closed());
+
+        running.cancel().await.unwrap();
+
+        assert!(
+            peer.subscription_sender(&id).is_none(),
+            "service shutdown left subscription sender registered in PeerState"
+        );
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_millis(200), notifications.recv()).await,
+            Ok(None)
+        ));
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn pending_responses_guard_clears_subscription_channels_on_drop() {
+        let (peer, _outbound) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let (sender, receiver) = mpsc::channel::<crate::model::ServerNotification>(1);
+        let id = RequestId::Number(42);
+        peer.state
+            .subscription_channels
+            .write()
+            .unwrap()
+            .insert(id.clone(), (sender, 1));
+
+        {
+            let _guard = PendingResponsesGuard(peer.state.clone());
+        }
+
+        assert!(peer.subscription_sender(&id).is_none());
+        assert!(receiver.is_closed());
     }
 
     #[tokio::test(start_paused = true)]
