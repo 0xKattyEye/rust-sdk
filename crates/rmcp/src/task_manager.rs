@@ -18,10 +18,15 @@
 //! before `tasks/get` for that id would resolve.
 
 use std::{
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
+    hash::{BuildHasher, Hasher},
     pin::Pin,
-    sync::{Arc, Mutex},
-    time::Instant,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use futures::{Future, FutureExt};
@@ -46,19 +51,65 @@ pub fn current_timestamp() -> String {
     crate::time::now_rfc3339()
 }
 
+#[derive(Default)]
+struct FastBuildHasher;
+
+struct FastHasher(u64);
+
+const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_ne_bytes(chunk.try_into().expect("8-byte chunk"));
+            h = (h.rotate_left(5) ^ word).wrapping_mul(FAST_HASH_K);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FAST_HASH_K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(FAST_HASH_K);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(FAST_HASH_K);
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
 /// Handle passed to a running task operation, allowing it to surface
 /// server-to-client requests (elicitation, sampling, roots) mid-task and
 /// await the client's `tasks/update` response.
 #[derive(Clone)]
 pub struct TaskContext {
-    task_id: String,
-    inner: Arc<Mutex<TaskManagerInner>>,
+    slot: Arc<TaskSlot>,
 }
 
 impl TaskContext {
     /// The id of the task this context belongs to.
     pub fn task_id(&self) -> &str {
-        &self.task_id
+        &self.slot.task_id
     }
 
     /// Surface a server-to-client request under `key` and wait for the
@@ -76,13 +127,16 @@ impl TaskContext {
         let key = key.into();
         let (tx, rx) = oneshot::channel();
         {
-            let mut inner = self.inner.lock().expect("task manager lock poisoned");
-            let entry = inner.tasks.get_mut(&self.task_id).ok_or_else(|| {
-                TaskExit::Error(McpError::internal_error(
+            let mut entry = self.slot.state.write().expect("task slot lock poisoned");
+            if entry.terminal.is_some() {
+                return Err(TaskExit::Error(McpError::internal_error(
                     "task no longer exists".to_string(),
                     None,
-                ))
-            })?;
+                )));
+            }
+            if self.slot.cancel_requested.load(Ordering::Acquire) {
+                return Err(TaskExit::Cancelled);
+            }
             if !entry.used_input_keys.insert(key.clone()) {
                 return Err(TaskExit::Error(McpError::internal_error(
                     format!("inputRequests key {key:?} was already used for this task"),
@@ -93,8 +147,7 @@ impl TaskContext {
             entry.touch();
         }
         let _withdraw_on_drop = PendingInputGuard {
-            inner: self.inner.clone(),
-            task_id: self.task_id.clone(),
+            slot: self.slot.clone(),
             key,
         };
         // The sender is dropped when `tasks/cancel` clears pending inputs.
@@ -103,8 +156,8 @@ impl TaskContext {
 
     /// Update the task's human-readable status message.
     pub fn set_status_message(&self, message: impl Into<String>) {
-        let mut inner = self.inner.lock().expect("task manager lock poisoned");
-        if let Some(entry) = inner.tasks.get_mut(&self.task_id) {
+        let mut entry = self.slot.state.write().expect("task slot lock poisoned");
+        if entry.terminal.is_none() {
             entry.task.status_message = Some(message.into());
             entry.touch();
         }
@@ -113,11 +166,7 @@ impl TaskContext {
     /// Returns `true` if `tasks/cancel` has been received for this task.
     /// Cooperative: operations should check this and stop when set.
     pub fn is_cancel_requested(&self) -> bool {
-        let inner = self.inner.lock().expect("task manager lock poisoned");
-        inner
-            .tasks
-            .get(&self.task_id)
-            .is_some_and(|e| e.cancel_requested)
+        self.slot.cancel_requested.load(Ordering::Acquire)
     }
 
     /// Resolves once `tasks/cancel` has been received for this task (or
@@ -131,12 +180,12 @@ impl TaskContext {
     /// anyway settles as `completed` — per SEP-2663 cancellation is
     /// cooperative and a task may reach a non-`cancelled` terminal status.
     pub async fn cancelled(&self) {
+        if self.slot.cancel_requested.load(Ordering::Acquire) {
+            return;
+        }
         let mut rx = {
-            let inner = self.inner.lock().expect("task manager lock poisoned");
-            let Some(entry) = inner.tasks.get(&self.task_id) else {
-                return;
-            };
-            if entry.cancel_requested {
+            let entry = self.slot.state.read().expect("task slot lock poisoned");
+            if entry.terminal.is_some() || self.slot.cancel_requested.load(Ordering::Acquire) {
                 return;
             }
             entry.cancel_signal.subscribe()
@@ -152,19 +201,16 @@ impl TaskContext {
 }
 
 struct PendingInputGuard {
-    inner: Arc<Mutex<TaskManagerInner>>,
-    task_id: String,
+    slot: Arc<TaskSlot>,
     key: String,
 }
 
 impl Drop for PendingInputGuard {
     fn drop(&mut self) {
-        let Ok(mut inner) = self.inner.lock() else {
+        let Ok(mut entry) = self.slot.state.write() else {
             return;
         };
-        if let Some(entry) = inner.tasks.get_mut(&self.task_id)
-            && entry.pending_inputs.remove(&self.key).is_some()
-        {
+        if entry.pending_inputs.remove(&self.key).is_some() {
             entry.touch();
         }
     }
@@ -194,6 +240,22 @@ impl From<McpError> for TaskExit {
 /// Boxed future representing the async operation backing a task.
 pub type TaskFuture = Pin<Box<dyn Future<Output = Result<CallToolResult, TaskExit>> + Send>>;
 
+struct TaskSlot {
+    task_id: String,
+    gen_id: u64,
+    created: Instant,
+    ttl: Option<Duration>,
+    cancel_requested: AtomicBool,
+    state: RwLock<TaskEntry>,
+}
+
+impl TaskSlot {
+    fn is_expired_at(&self, now: Instant) -> bool {
+        self.ttl
+            .is_some_and(|ttl| now.saturating_duration_since(self.created) >= ttl)
+    }
+}
+
 struct TaskEntry {
     task: Task,
     /// Terminal payload, if the task has finished.
@@ -203,13 +265,11 @@ struct TaskEntry {
     /// Outstanding input requests keyed by their unique identifier.
     pending_inputs: HashMap<String, (InputRequest, oneshot::Sender<serde_json::Value>)>,
     /// Every key ever used, to enforce uniqueness across the task lifetime.
-    used_input_keys: std::collections::HashSet<String>,
-    cancel_requested: bool,
+    used_input_keys: HashSet<String>,
     /// Signals the running operation that cancellation was requested
     /// (`true` once `tasks/cancel` arrives). Cooperative: the operation
     /// decides whether and how to stop.
     cancel_signal: tokio::sync::watch::Sender<bool>,
-    created: Instant,
     join_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -227,6 +287,8 @@ impl TaskEntry {
     }
 
     fn detailed(&self) -> DetailedTask {
+        let mut task = self.task.clone();
+        task.status = self.current_status();
         let payload = match &self.terminal {
             Some(p) => p.clone(),
             None if !self.pending_inputs.is_empty() => TaskPayload::InputRequired {
@@ -238,13 +300,66 @@ impl TaskEntry {
             },
             None => TaskPayload::Working,
         };
-        DetailedTask::new(self.task.clone(), payload)
+        DetailedTask::new(task, payload)
     }
 }
 
 #[derive(Default)]
 struct TaskManagerInner {
-    tasks: HashMap<String, TaskEntry>,
+    tasks: HashMap<String, Arc<TaskSlot>, FastBuildHasher>,
+    by_gen: HashMap<u64, String, FastBuildHasher>,
+    /// Min-heap of `(created + ttl, gen_id)` for non-terminal tasks with finite TTL.
+    running_deadlines: BinaryHeap<Reverse<(Instant, u64)>>,
+    /// Min-heap of `(terminal_at + ttl, gen_id)` for terminal tasks with finite TTL.
+    eviction_deadlines: BinaryHeap<Reverse<(Instant, u64)>>,
+    /// Cached earliest deadline across both heaps for O(1) read-path expiry checks.
+    next_deadline: Option<Instant>,
+    /// Count of non-terminal tasks, maintained incrementally in O(1).
+    running_count: usize,
+    next_gen: u64,
+}
+
+impl TaskManagerInner {
+    #[inline]
+    fn needs_sweep(&self, now: Instant) -> bool {
+        self.next_deadline.is_some_and(|deadline| now >= deadline)
+    }
+
+    #[inline]
+    fn recompute_next_deadline(&mut self) {
+        let next_run = self.running_deadlines.peek().map(|Reverse((t, _))| *t);
+        let next_evict = self.eviction_deadlines.peek().map(|Reverse((t, _))| *t);
+        self.next_deadline = match (next_run, next_evict) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+
+    fn compact_heaps_if_needed(&mut self) {
+        let limit = self.tasks.len().saturating_mul(2).max(64);
+        if self.running_deadlines.len() > limit {
+            let mut fresh = BinaryHeap::with_capacity(self.tasks.len());
+            for slot in self.tasks.values() {
+                if slot.ttl.is_some()
+                    && let Some(run_at) =
+                        slot.created.checked_add(slot.ttl.expect("checked is_some"))
+                    && slot
+                        .state
+                        .read()
+                        .expect("task slot lock poisoned")
+                        .terminal
+                        .is_none()
+                {
+                    fresh.push(Reverse((run_at, slot.gen_id)));
+                }
+            }
+            self.running_deadlines = fresh;
+        }
+        if self.eviction_deadlines.len() > limit {
+            self.eviction_deadlines
+                .retain(|Reverse((_, gen_id))| self.by_gen.contains_key(gen_id));
+        }
+    }
 }
 
 /// Options controlling a spawned task.
@@ -299,12 +414,12 @@ impl TaskOptions {
 ///
 /// # Retention
 ///
-/// Entries are swept opportunistically on every `spawn` / `get_task` /
-/// `update_task` / `cancel_task` / `running_task_count` call: non-terminal
-/// tasks whose `ttl_ms` has elapsed are marked `failed` (their operation is
-/// aborted), and terminal tasks are evicted after being retained for one
-/// further `ttl_ms` window past their terminal transition so pollers can
-/// observe the final state.
+/// Entries are swept opportunistically on `spawn` / `get_task` /
+/// `update_task` / `cancel_task` / `running_task_count` calls whenever a TTL
+/// deadline has elapsed: non-terminal tasks whose `ttl_ms` has elapsed are
+/// marked `failed` (their operation is aborted), and terminal tasks are evicted
+/// after being retained for one further `ttl_ms` window past their terminal
+/// transition so pollers can observe the final state.
 ///
 /// Note that the retention window intentionally extends past the
 /// creation-based lifetime that `ttl_ms` advertises on the wire: a task that
@@ -322,12 +437,38 @@ impl TaskOptions {
 /// until the next call.
 #[derive(Clone, Default)]
 pub struct TaskManager {
-    inner: Arc<Mutex<TaskManagerInner>>,
+    inner: Arc<RwLock<TaskManagerInner>>,
 }
 
 impl TaskManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Ensures any tasks whose TTL or retention deadline has elapsed by `now`
+    /// are transitioned or evicted. Fast-paths under a shared read lock when no
+    /// deadline is due, taking a write lock only when work is actually due.
+    fn ensure_swept(&self) {
+        let now = Instant::now();
+        let needs_write = {
+            let inner = self.inner.read().expect("task manager lock poisoned");
+            inner.needs_sweep(now)
+        };
+        if !needs_write {
+            return;
+        }
+        let aborted = {
+            let mut inner = self.inner.write().expect("task manager lock poisoned");
+            let now = Instant::now();
+            if inner.needs_sweep(now) {
+                Self::sweep_expired(&mut inner, now)
+            } else {
+                Vec::new()
+            }
+        };
+        for handle in aborted {
+            handle.abort();
+        }
     }
 
     /// Spawn an operation as a task and return its seed [`Task`] state for a
@@ -344,35 +485,52 @@ impl TaskManager {
         F: FnOnce(TaskContext) -> TaskFuture,
     {
         let task_id = uuid::Uuid::new_v4().to_string();
-        let now = current_timestamp();
-        let mut task = Task::new(task_id.clone(), TaskStatus::Working, now.clone(), now);
+        let now_ts = current_timestamp();
+        let mut task = Task::new(task_id.clone(), TaskStatus::Working, now_ts.clone(), now_ts);
         task.ttl_ms = options.ttl_ms;
         task.poll_interval_ms = options.poll_interval_ms;
         task.status_message = options.status_message;
 
-        let entry = TaskEntry {
-            task: task.clone(),
-            terminal: None,
-            terminal_at: None,
-            pending_inputs: HashMap::new(),
-            used_input_keys: std::collections::HashSet::new(),
-            cancel_requested: false,
-            cancel_signal: tokio::sync::watch::channel(false).0,
-            created: Instant::now(),
-            join_handle: None,
-        };
-        {
-            let mut inner = self.inner.lock().expect("task manager lock poisoned");
-            // Opportunistic TTL sweep on every task creation, so terminal
-            // entries are evicted even if clients never poll again.
-            Self::sweep_expired(&mut inner);
-            inner.tasks.insert(task_id.clone(), entry);
-        }
+        let created = Instant::now();
+        let ttl = options.ttl_ms.map(Duration::from_millis);
+        let run_deadline = ttl.and_then(|d| created.checked_add(d));
 
-        let context = TaskContext {
-            task_id: task_id.clone(),
-            inner: self.inner.clone(),
+        // Opportunistic TTL sweep on task creation, so terminal entries are
+        // evicted even if clients never poll again.
+        self.ensure_swept();
+
+        let (slot, gen_id) = {
+            let mut inner = self.inner.write().expect("task manager lock poisoned");
+            let gen_id = inner.next_gen;
+            inner.next_gen = inner.next_gen.wrapping_add(1);
+            let entry = TaskEntry {
+                task: task.clone(),
+                terminal: None,
+                terminal_at: None,
+                pending_inputs: HashMap::new(),
+                used_input_keys: HashSet::new(),
+                cancel_signal: tokio::sync::watch::channel(false).0,
+                join_handle: None,
+            };
+            let slot = Arc::new(TaskSlot {
+                task_id: task_id.clone(),
+                gen_id,
+                created,
+                ttl,
+                cancel_requested: AtomicBool::new(false),
+                state: RwLock::new(entry),
+            });
+            inner.tasks.insert(task_id.clone(), slot.clone());
+            inner.by_gen.insert(gen_id, task_id.clone());
+            inner.running_count += 1;
+            if let Some(deadline) = run_deadline {
+                inner.running_deadlines.push(Reverse((deadline, gen_id)));
+                inner.recompute_next_deadline();
+            }
+            (slot, gen_id)
         };
+
+        let context = TaskContext { slot };
         // The entry is already visible, so a panic in the factory itself would
         // leave it `working` with no operation behind it. Remove it and let the
         // panic continue: the caller gets no task, so none is left to observe.
@@ -380,11 +538,12 @@ impl TaskManager {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_future(context))) {
                 Ok(future) => future,
                 Err(panic) => {
-                    self.inner
-                        .lock()
-                        .expect("task manager lock poisoned")
-                        .tasks
-                        .remove(&task_id);
+                    let mut inner = self.inner.write().expect("task manager lock poisoned");
+                    if inner.tasks.remove(&task_id).is_some() {
+                        inner.by_gen.remove(&gen_id);
+                        inner.running_count -= 1;
+                    }
+                    drop(inner);
                     std::panic::resume_unwind(panic);
                 }
             };
@@ -409,8 +568,10 @@ impl TaskManager {
                             None,
                         )))
                     });
-            let mut inner = inner.lock().expect("task manager lock poisoned");
-            if let Some(entry) = inner.tasks.get_mut(&id_for_task) {
+            let now = Instant::now();
+            let mut store = inner.write().expect("task manager lock poisoned");
+            if let Some(slot) = store.tasks.get(&id_for_task).cloned() {
+                let mut entry = slot.state.write().expect("task slot lock poisoned");
                 if entry.terminal.is_none() {
                     entry.terminal = Some(match result {
                         Ok(result) => TaskPayload::Completed {
@@ -421,27 +582,40 @@ impl TaskManager {
                             error: error_to_object(&error),
                         },
                     });
-                    entry.terminal_at = Some(Instant::now());
+                    entry.terminal_at = Some(now);
                     entry.pending_inputs.clear();
                     entry.touch();
                     entry.task.status = entry.current_status();
+                    store.running_count -= 1;
+                    if let Some(evict_at) = entry
+                        .task
+                        .ttl_ms
+                        .and_then(|ms| now.checked_add(Duration::from_millis(ms)))
+                    {
+                        store
+                            .eviction_deadlines
+                            .push(Reverse((evict_at, slot.gen_id)));
+                        store.recompute_next_deadline();
+                    }
                 }
                 // The operation has finished; drop the JoinHandle so it is
                 // not retained for the rest of the retention window.
                 entry.join_handle = None;
             }
         });
-        match self
+        let slot = self
             .inner
-            .lock()
+            .read()
             .expect("task manager lock poisoned")
             .tasks
-            .get_mut(&task_id)
-        {
+            .get(&task_id)
+            .cloned();
+        match slot {
             // Only store the handle while the operation is still running: if
             // it already settled, the completion path above ran first and a
             // stored handle would never be cleared.
-            Some(entry) => {
+            Some(slot) => {
+                let mut entry = slot.state.write().expect("task slot lock poisoned");
                 if entry.terminal.is_none() {
                     entry.join_handle = Some(handle);
                 }
@@ -453,15 +627,36 @@ impl TaskManager {
         task
     }
 
+    fn lookup_slot_after_sweep(&self, task_id: &str) -> Result<Arc<TaskSlot>, McpError> {
+        self.ensure_swept();
+        let inner = self.inner.read().expect("task manager lock poisoned");
+        inner
+            .tasks
+            .get(task_id)
+            .cloned()
+            .ok_or_else(|| unknown_task(task_id))
+    }
+
     /// Handle `tasks/get`: return the current [`DetailedTask`] state.
     pub fn get_task(&self, task_id: &str) -> Result<DetailedTask, McpError> {
-        let mut inner = self.inner.lock().expect("task manager lock poisoned");
-        Self::sweep_expired(&mut inner);
-        let entry = inner
+        let slot = self.lookup_slot_after_sweep(task_id)?;
+        {
+            let entry = slot.state.read().expect("task slot lock poisoned");
+            if entry.terminal.is_some() || !slot.is_expired_at(Instant::now()) {
+                return Ok(entry.detailed());
+            }
+        }
+        // This specific slot just crossed its TTL boundary; run the shared sweep
+        // so running_count and eviction_deadlines are updated atomically.
+        self.ensure_swept();
+        let inner = self.inner.read().expect("task manager lock poisoned");
+        let slot = inner
             .tasks
-            .get_mut(task_id)
+            .get(task_id)
+            .cloned()
             .ok_or_else(|| unknown_task(task_id))?;
-        entry.task.status = entry.current_status();
+        drop(inner);
+        let entry = slot.state.read().expect("task slot lock poisoned");
         Ok(entry.detailed())
     }
 
@@ -473,12 +668,8 @@ impl TaskManager {
         task_id: &str,
         input_responses: impl IntoIterator<Item = (String, serde_json::Value)>,
     ) -> Result<(), McpError> {
-        let mut inner = self.inner.lock().expect("task manager lock poisoned");
-        Self::sweep_expired(&mut inner);
-        let entry = inner
-            .tasks
-            .get_mut(task_id)
-            .ok_or_else(|| unknown_task(task_id))?;
+        let slot = self.lookup_slot_after_sweep(task_id)?;
+        let mut entry = slot.state.write().expect("task slot lock poisoned");
         for (key, value) in input_responses {
             if let Some((_, tx)) = entry.pending_inputs.remove(&key) {
                 // Receiver dropped means the operation moved on; ignore.
@@ -506,13 +697,9 @@ impl TaskManager {
     /// - finishes its work anyway → recorded as `completed` — per the spec,
     ///   "the task may still reach a non-`cancelled` terminal status".
     pub fn cancel_task(&self, task_id: &str) -> Result<(), McpError> {
-        let mut inner = self.inner.lock().expect("task manager lock poisoned");
-        Self::sweep_expired(&mut inner);
-        let entry = inner
-            .tasks
-            .get_mut(task_id)
-            .ok_or_else(|| unknown_task(task_id))?;
-        entry.cancel_requested = true;
+        let slot = self.lookup_slot_after_sweep(task_id)?;
+        let mut entry = slot.state.write().expect("task slot lock poisoned");
+        slot.cancel_requested.store(true, Ordering::Release);
         let _ = entry.cancel_signal.send(true);
         if entry.terminal.is_none() {
             // Wake any operation parked on `request_input`: dropping the
@@ -528,67 +715,124 @@ impl TaskManager {
 
     /// Number of tasks currently in a non-terminal state.
     pub fn running_task_count(&self) -> usize {
-        let mut inner = self.inner.lock().expect("task manager lock poisoned");
-        Self::sweep_expired(&mut inner);
-        inner
-            .tasks
-            .values()
-            .filter(|e| e.terminal.is_none())
-            .count()
+        let now = Instant::now();
+        {
+            let inner = self.inner.read().expect("task manager lock poisoned");
+            if !inner.needs_sweep(now) {
+                return inner.running_count;
+            }
+        }
+        let aborted = {
+            let mut inner = self.inner.write().expect("task manager lock poisoned");
+            let now = Instant::now();
+            if inner.needs_sweep(now) {
+                let aborted = Self::sweep_expired(&mut inner, now);
+                (aborted, inner.running_count)
+            } else {
+                (Vec::new(), inner.running_count)
+            }
+        };
+        for handle in aborted.0 {
+            handle.abort();
+        }
+        aborted.1
     }
 
     /// Abort all running tasks and clear all task state.
     pub fn shutdown(&self) {
-        let mut inner = self.inner.lock().expect("task manager lock poisoned");
-        for (_, mut entry) in inner.tasks.drain() {
-            if let Some(handle) = entry.join_handle.take() {
-                handle.abort();
+        let mut handles = Vec::new();
+        {
+            let mut inner = self.inner.write().expect("task manager lock poisoned");
+            inner.by_gen.clear();
+            inner.running_deadlines.clear();
+            inner.eviction_deadlines.clear();
+            inner.next_deadline = None;
+            inner.running_count = 0;
+            for (_, slot) in inner.tasks.drain() {
+                if let Ok(mut entry) = slot.state.write()
+                    && let Some(handle) = entry.join_handle.take()
+                {
+                    handles.push(handle);
+                }
             }
+        }
+        for handle in handles {
+            handle.abort();
         }
     }
 
-    /// TTL sweep, run from every `TaskManager` entry point (SEP-2663: servers
-    /// MAY mark a task `failed` any time after its TTL elapses, and
-    /// subsequently delete it at any time; `ttl_ms: None` means unlimited
-    /// retention).
+    /// Deadline-driven TTL sweep (SEP-2663: servers MAY mark a task `failed`
+    /// any time after its TTL elapses, and subsequently delete it at any time;
+    /// `ttl_ms: None` means unlimited retention).
     ///
-    /// Two phases per entry:
+    /// Pops only entries whose scheduled deadline is `<= now` from two min-heaps
+    /// (`O(k log N)` for the `k` actually-due tasks instead of `O(N)` per call):
     /// 1. A non-terminal task whose TTL has elapsed is marked `failed` (its
     ///    operation is aborted — the TTL is the SDK's hard-stop safety valve,
-    ///    unlike cooperative `tasks/cancel`).
+    ///    unlike cooperative `tasks/cancel`) and scheduled for eviction.
     /// 2. A *terminal* task is evicted once it has been retained for a full
     ///    TTL window after reaching its terminal state, so well-behaved
     ///    pollers get a chance to observe the final status before late
     ///    `tasks/get` calls start returning `-32602`.
-    fn sweep_expired(inner: &mut TaskManagerInner) {
+    fn sweep_expired(
+        inner: &mut TaskManagerInner,
+        now: Instant,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut handles_to_abort = Vec::new();
+
         // Phase 1: fail overdue non-terminal tasks.
-        for entry in inner.tasks.values_mut() {
-            if entry.terminal.is_none()
-                && let Some(ttl_ms) = entry.task.ttl_ms
-                && entry.created.elapsed().as_millis() >= u128::from(ttl_ms)
+        while let Some(&Reverse((deadline, gen_id))) = inner.running_deadlines.peek() {
+            if deadline > now {
+                break;
+            }
+            inner.running_deadlines.pop();
+            let Some(task_id) = inner.by_gen.get(&gen_id).cloned() else {
+                continue;
+            };
+            let Some(slot) = inner.tasks.get(&task_id).cloned() else {
+                continue;
+            };
+            let mut entry = slot.state.write().expect("task slot lock poisoned");
+            if entry.terminal.is_some() {
+                continue;
+            }
+            if let Some(handle) = entry.join_handle.take() {
+                handles_to_abort.push(handle);
+            }
+            entry.terminal = Some(TaskPayload::Failed {
+                error: error_to_object(&McpError::internal_error(
+                    "task expired: TTL elapsed before completion".to_string(),
+                    None,
+                )),
+            });
+            entry.terminal_at = Some(now);
+            entry.pending_inputs.clear();
+            entry.touch();
+            entry.task.status = TaskStatus::Failed;
+            inner.running_count -= 1;
+            if let Some(evict_at) = entry
+                .task
+                .ttl_ms
+                .and_then(|ms| now.checked_add(Duration::from_millis(ms)))
             {
-                if let Some(handle) = entry.join_handle.take() {
-                    handle.abort();
-                }
-                entry.terminal = Some(TaskPayload::Failed {
-                    error: error_to_object(&McpError::internal_error(
-                        "task expired: TTL elapsed before completion".to_string(),
-                        None,
-                    )),
-                });
-                entry.terminal_at = Some(Instant::now());
-                entry.pending_inputs.clear();
-                entry.touch();
-                entry.task.status = TaskStatus::Failed;
+                inner.eviction_deadlines.push(Reverse((evict_at, gen_id)));
             }
         }
+
         // Phase 2: evict terminal tasks whose retention window has passed.
-        inner.tasks.retain(|_, entry| {
-            let (Some(ttl_ms), Some(terminal_at)) = (entry.task.ttl_ms, entry.terminal_at) else {
-                return true;
-            };
-            terminal_at.elapsed().as_millis() < u128::from(ttl_ms)
-        });
+        while let Some(&Reverse((deadline, gen_id))) = inner.eviction_deadlines.peek() {
+            if deadline > now {
+                break;
+            }
+            inner.eviction_deadlines.pop();
+            if let Some(task_id) = inner.by_gen.remove(&gen_id) {
+                inner.tasks.remove(&task_id);
+            }
+        }
+
+        inner.compact_heaps_if_needed();
+        inner.recompute_next_deadline();
+        handles_to_abort
     }
 }
 
@@ -622,6 +866,8 @@ fn error_to_object(error: &McpError) -> JsonObject {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
     use crate::model::ContentBlock;
 
@@ -702,7 +948,7 @@ mod tests {
             "the factory's panic should reach the caller"
         );
         assert_eq!(manager.running_task_count(), 0);
-        assert!(manager.inner.lock().unwrap().tasks.is_empty());
+        assert!(manager.inner.read().unwrap().tasks.is_empty());
     }
 
     #[tokio::test]
@@ -1151,5 +1397,119 @@ mod tests {
             }
         }
         panic!("task operation did not run");
+    }
+
+    #[tokio::test]
+    async fn zero_ttl_and_u64_max_ttl_do_not_panic_or_drift() {
+        let manager = TaskManager::new();
+        let zero = manager.spawn(TaskOptions::new().with_ttl_ms(0), |_ctx| {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Ok(ok_result("never"))
+            })
+        });
+        let forever = manager.spawn(TaskOptions::new().with_ttl_ms(u64::MAX), |_ctx| {
+            Box::pin(async { Ok(ok_result("forever")) })
+        });
+        // With 0ms TTL and 0ms retention window, overdue tasks fail and are immediately
+        // eligible for eviction (returning INVALID_PARAMS once swept).
+        assert_eq!(
+            manager.get_task(&zero.task_id).unwrap_err().code,
+            crate::model::ErrorCode::INVALID_PARAMS
+        );
+        assert_eq!(manager.running_task_count(), 1);
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if manager.get_task(&forever.task_id).unwrap().status() == TaskStatus::Completed {
+                assert_eq!(manager.running_task_count(), 0);
+                return;
+            }
+        }
+        panic!("u64::MAX TTL task did not complete");
+    }
+
+    #[tokio::test]
+    async fn request_input_after_cancel_returns_cancelled() {
+        let manager = TaskManager::new();
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let (cancel_seen_tx, cancel_seen_rx) = oneshot::channel::<bool>();
+        let (exit_tx, exit_rx) = oneshot::channel::<bool>();
+        let task = manager.spawn(TaskOptions::default(), move |ctx| {
+            Box::pin(async move {
+                let before = ctx.is_cancel_requested();
+                let _ = ready_tx.send(());
+                ctx.cancelled().await;
+                let after = ctx.is_cancel_requested();
+                let _ = cancel_seen_tx.send(!before && after);
+                let request: InputRequest = serde_json::from_value(serde_json::json!({
+                    "method": "elicitation/create",
+                    "params": {
+                        "message": "Asked after cancel",
+                        "requestedSchema": {"type": "object", "properties": {}}
+                    }
+                }))
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let result = ctx.request_input("after-cancel", request).await;
+                let _ = exit_tx.send(matches!(result, Err(TaskExit::Cancelled)));
+                result.map(|_| ok_result("unexpected"))
+            })
+        });
+        ready_rx.await.unwrap();
+        manager.cancel_task(&task.task_id).unwrap();
+        assert!(cancel_seen_rx.await.unwrap());
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), exit_rx)
+            .await
+            .expect("request_input after cancel must not park")
+            .expect("exit channel should not be dropped");
+        assert!(cancelled);
+    }
+
+    #[tokio::test]
+    async fn concurrent_polls_and_completions_keep_running_count_consistent() {
+        let manager = TaskManager::new();
+        let mut ids = Vec::new();
+        for _ in 0..64 {
+            let t = manager.spawn(TaskOptions::default(), |_ctx| {
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    Ok(ok_result("ok"))
+                })
+            });
+            ids.push(t.task_id);
+        }
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let tm = manager.clone();
+            let worker_ids: Vec<_> = ids.iter().skip(worker).step_by(4).cloned().collect();
+            handles.push(tokio::spawn(async move {
+                for _ in 0..20 {
+                    for id in &worker_ids {
+                        let _ = tm.get_task(id).unwrap();
+                        black_box_count(tm.running_task_count());
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        for _ in 0..100 {
+            if manager.running_task_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(manager.running_task_count(), 0);
+        let store = manager.inner.read().unwrap();
+        let actual_running = store
+            .tasks
+            .values()
+            .filter(|s| s.state.read().unwrap().terminal.is_none())
+            .count();
+        assert_eq!(store.running_count, actual_running);
+    }
+
+    fn black_box_count(v: usize) {
+        std::hint::black_box(v);
     }
 }
