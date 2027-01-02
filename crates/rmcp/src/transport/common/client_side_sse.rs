@@ -7,7 +7,7 @@ use std::{
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt, stream::BoxStream};
-use sse_stream::{Error as SseError, Sse, SseStream};
+use sse_stream::{Error as SseError, Sse};
 use thiserror::Error;
 
 use crate::model::ServerJsonRpcMessage;
@@ -25,124 +25,908 @@ enum BoundedSseStreamError {
     EventTooLarge { max_size: usize },
 }
 
-#[derive(Debug)]
-struct SseEventSizeLimiter {
-    max_size: usize,
-    retained_size: usize,
-    partial_line: Vec<u8>,
-    first_line: bool,
-    previous_was_cr: bool,
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_CR: u64 = 0x0d0d_0d0d_0d0d_0d0d;
+const SWAR_LF: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+
+#[inline(always)]
+fn swar_cr_or_lf_mask(word: u64) -> u64 {
+    let x = word ^ SWAR_CR;
+    let y = word ^ SWAR_LF;
+    ((x.wrapping_sub(SWAR_LO) & !x) | (y.wrapping_sub(SWAR_LO) & !y)) & SWAR_HI
 }
 
-impl SseEventSizeLimiter {
+/// Finds the byte offset of the first `\r` or `\n` in `bytes`, scanning 32 bytes
+/// per iteration in safe Rust via 64-bit SWAR.
+#[inline]
+fn find_cr_or_lf(mut bytes: &[u8]) -> Option<usize> {
+    let base = bytes;
+    while bytes.len() >= 32 {
+        let m0 = swar_cr_or_lf_mask(u64::from_le_bytes(
+            bytes[0..8].try_into().expect("slice has >= 32 bytes"),
+        ));
+        let m1 = swar_cr_or_lf_mask(u64::from_le_bytes(
+            bytes[8..16].try_into().expect("slice has >= 32 bytes"),
+        ));
+        let m2 = swar_cr_or_lf_mask(u64::from_le_bytes(
+            bytes[16..24].try_into().expect("slice has >= 32 bytes"),
+        ));
+        let m3 = swar_cr_or_lf_mask(u64::from_le_bytes(
+            bytes[24..32].try_into().expect("slice has >= 32 bytes"),
+        ));
+        if (m0 | m1 | m2 | m3) != 0 {
+            let off = if m0 != 0 {
+                (m0.trailing_zeros() >> 3) as usize
+            } else if m1 != 0 {
+                8 + (m1.trailing_zeros() >> 3) as usize
+            } else if m2 != 0 {
+                16 + (m2.trailing_zeros() >> 3) as usize
+            } else {
+                24 + (m3.trailing_zeros() >> 3) as usize
+            };
+            return Some(base.len() - bytes.len() + off);
+        }
+        bytes = &bytes[32..];
+    }
+    while bytes.len() >= 8 {
+        let m = swar_cr_or_lf_mask(u64::from_le_bytes(
+            bytes[..8].try_into().expect("slice has >= 8 bytes"),
+        ));
+        if m != 0 {
+            return Some(base.len() - bytes.len() + (m.trailing_zeros() >> 3) as usize);
+        }
+        bytes = &bytes[8..];
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\r' || b == b'\n' {
+            return Some(base.len() - bytes.len() + i);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineMode {
+    Prefix,
+    DataValue,
+    EventValue,
+    IdValue,
+    RetryValue,
+    Comment,
+    Ignored,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Utf8Carry {
+    bytes: [u8; 4],
+    len: u8,
+}
+
+#[inline(always)]
+fn set_lossy_utf8(slot: &mut Option<String>, value: &[u8]) {
+    match std::str::from_utf8(value) {
+        Ok(s) => match slot {
+            Some(existing) => {
+                existing.clear();
+                existing.push_str(s);
+            }
+            None => *slot = Some(String::from(s)),
+        },
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(value);
+            match slot {
+                Some(existing) => {
+                    existing.clear();
+                    existing.push_str(&lossy);
+                }
+                None => *slot = Some(lossy.into_owned()),
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn push_str_exact(buf: &mut String, s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    if buf.is_empty() && buf.capacity() == 0 {
+        *buf = String::from(s);
+    } else {
+        buf.push_str(s);
+    }
+}
+
+#[inline(always)]
+fn push_char_exact(buf: &mut String, ch: char) {
+    if buf.is_empty() && buf.capacity() == 0 {
+        let mut s = String::with_capacity(ch.len_utf8());
+        s.push(ch);
+        *buf = s;
+    } else {
+        buf.push(ch);
+    }
+}
+
+/// Streams `bytes` into `buf` with WHATWG-compatible UTF-8 lossy replacement,
+/// preserving 0..=3 trailing incomplete UTF-8 bytes in `carry` across chunks.
+#[inline]
+fn decode_utf8_streaming(buf: &mut String, carry: &mut Utf8Carry, mut bytes: &[u8]) {
+    loop {
+        if carry.len > 0 {
+            let c_len = carry.len as usize;
+            let mut tmp = [0u8; 4];
+            tmp[..c_len].copy_from_slice(&carry.bytes[..c_len]);
+            let take = (4 - c_len).min(bytes.len());
+            tmp[c_len..c_len + take].copy_from_slice(&bytes[..take]);
+            let filled = c_len + take;
+
+            match std::str::from_utf8(&tmp[..filled]) {
+                Ok(s) => {
+                    push_str_exact(buf, s);
+                    carry.len = 0;
+                    bytes = &bytes[take..];
+                    continue;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if let Some(err_len) = e.error_len() {
+                        if valid > 0 {
+                            // `tmp[..valid]` was the incomplete carry prefix; emit one
+                            // replacement char and re-process from the start of `bytes`.
+                            debug_assert_eq!(valid, c_len);
+                            push_char_exact(buf, '\u{FFFD}');
+                            carry.len = 0;
+                            continue;
+                        }
+                        push_char_exact(buf, '\u{FFFD}');
+                        if err_len >= c_len {
+                            carry.len = 0;
+                            bytes = &bytes[err_len - c_len..];
+                        } else {
+                            let rem = filled - err_len;
+                            carry.bytes[..rem].copy_from_slice(&tmp[err_len..filled]);
+                            carry.len = rem as u8;
+                            bytes = &bytes[take..];
+                        }
+                        continue;
+                    } else {
+                        debug_assert_eq!(valid, 0);
+                        carry.bytes[..filled].copy_from_slice(&tmp[..filled]);
+                        carry.len = filled as u8;
+                        return;
+                    }
+                }
+            }
+        }
+
+        if bytes.is_empty() {
+            return;
+        }
+
+        match std::str::from_utf8(bytes) {
+            Ok(s) => {
+                push_str_exact(buf, s);
+                return;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    let s = std::str::from_utf8(&bytes[..valid])
+                        .expect("valid_up_to prefix is valid UTF-8");
+                    push_str_exact(buf, s);
+                }
+                if let Some(err_len) = e.error_len() {
+                    push_char_exact(buf, '\u{FFFD}');
+                    bytes = &bytes[valid + err_len..];
+                } else {
+                    let rem = &bytes[valid..];
+                    debug_assert!(rem.len() <= 3);
+                    carry.bytes[..rem.len()].copy_from_slice(rem);
+                    carry.len = rem.len() as u8;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn flush_utf8_carry(buf: &mut String, carry: &mut Utf8Carry) {
+    if carry.len > 0 {
+        push_char_exact(buf, '\u{FFFD}');
+        carry.len = 0;
+    }
+}
+
+#[derive(Debug)]
+struct SseParser {
+    max_size: usize,
+    retained_size: usize,
+    line_raw_len: usize,
+    mode: LineMode,
+    prefix: [u8; 6],
+    prefix_len: u8,
+    first_line: bool,
+    previous_was_cr: bool,
+    strip_leading_space: bool,
+    id_tainted: bool,
+    retry_acc: u64,
+    retry_valid: bool,
+    utf8_carry: Utf8Carry,
+    has_fields: bool,
+    has_data: bool,
+    data_buf: String,
+    event: Option<String>,
+    event_buf: String,
+    id: Option<String>,
+    id_buf: String,
+    retry: Option<u64>,
+}
+
+enum ParseOutcome {
+    Event(Sse, usize),
+    NeedMore(usize),
+}
+
+impl SseParser {
     fn new(max_size: usize) -> Self {
         Self {
             max_size,
             retained_size: 0,
-            partial_line: Vec::new(),
+            line_raw_len: 0,
+            mode: LineMode::Prefix,
+            prefix: [0u8; 6],
+            prefix_len: 0,
             first_line: true,
             previous_was_cr: false,
+            strip_leading_space: false,
+            id_tainted: false,
+            retry_acc: 0,
+            retry_valid: false,
+            utf8_carry: Utf8Carry::default(),
+            has_fields: false,
+            has_data: false,
+            data_buf: String::new(),
+            event: None,
+            event_buf: String::new(),
+            id: None,
+            id_buf: String::new(),
+            retry: None,
         }
     }
 
-    fn observe(&mut self, chunk: &[u8], mut on_line: impl FnMut(&[u8])) -> Result<(), ()> {
-        for part in chunk.split_inclusive(|&byte| matches!(byte, b'\r' | b'\n')) {
-            if std::mem::take(&mut self.previous_was_cr) && part == b"\n" {
-                continue;
-            }
+    #[inline]
+    fn charge_bytes(&self, len: usize) -> Result<(), BoundedSseStreamError> {
+        if self
+            .retained_size
+            .saturating_add(self.line_raw_len)
+            .saturating_add(len)
+            > self.max_size
+        {
+            return Err(BoundedSseStreamError::EventTooLarge {
+                max_size: self.max_size,
+            });
+        }
+        Ok(())
+    }
 
-            let (bytes, complete) = match part.split_last() {
-                Some((b'\r' | b'\n', bytes)) => (bytes, true),
-                _ => (part, false),
+    /// Classifies the accumulated `self.prefix[..self.prefix_len]` (when `!self.first_line`)
+    /// once a colon is present or once it diverges from all known field prefixes.
+    /// Returns `true` if `self.mode` changed out of `LineMode::Prefix`.
+    #[inline]
+    fn try_classify_prefix(&mut self) -> bool {
+        let len = self.prefix_len as usize;
+        let buf = &self.prefix[..len];
+
+        if let Some(colon) = buf.iter().position(|&b| b == b':') {
+            let name = &buf[..colon];
+            self.mode = match name {
+                b"" => LineMode::Comment,
+                b"data" => {
+                    self.has_fields = true;
+                    if self.has_data {
+                        self.data_buf.push('\n');
+                    } else {
+                        self.has_data = true;
+                    }
+                    self.strip_leading_space = true;
+                    LineMode::DataValue
+                }
+                b"event" => {
+                    self.has_fields = true;
+                    self.event_buf.clear();
+                    self.strip_leading_space = true;
+                    LineMode::EventValue
+                }
+                b"id" => {
+                    self.id_tainted = false;
+                    self.id_buf.clear();
+                    self.strip_leading_space = true;
+                    LineMode::IdValue
+                }
+                b"retry" => {
+                    self.retry_acc = 0;
+                    self.retry_valid = true;
+                    self.strip_leading_space = true;
+                    LineMode::RetryValue
+                }
+                _ => LineMode::Ignored,
             };
-            // Charge the raw bytes before buffering, discarding or replacing any fields.
-            let raw_len = self.partial_line.len().saturating_add(bytes.len());
-            if self.retained_size.saturating_add(raw_len) > self.max_size {
-                return Err(());
-            }
-            if !complete {
-                self.partial_line.extend_from_slice(bytes);
-                continue;
-            }
-            self.previous_was_cr = part.ends_with(b"\r");
+            self.prefix_len = 0;
+            return true;
+        }
 
-            let mut line = bytes;
-            if !self.partial_line.is_empty() {
-                self.partial_line.extend_from_slice(bytes);
-                line = &self.partial_line;
-            }
-            if std::mem::take(&mut self.first_line) {
-                line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
-            }
-            if line.is_empty() {
-                self.retained_size = 0;
-            } else if !line.starts_with(b":") {
-                // Count one newline per field, including those joined into multiline data.
-                self.retained_size = self.retained_size.saturating_add(raw_len).saturating_add(1);
-                if self.retained_size > self.max_size {
-                    return Err(());
+        let could_match_known = matches!(
+            buf,
+            [] | [b':']
+                | [b'd']
+                | [b'd', b'a']
+                | [b'd', b'a', b't']
+                | [b'd', b'a', b't', b'a']
+                | [b'e']
+                | [b'e', b'v']
+                | [b'e', b'v', b'e']
+                | [b'e', b'v', b'e', b'n']
+                | [b'e', b'v', b'e', b'n', b't']
+                | [b'i']
+                | [b'i', b'd']
+                | [b'r']
+                | [b'r', b'e']
+                | [b'r', b'e', b't']
+                | [b'r', b'e', b't', b'r']
+                | [b'r', b'e', b't', b'r', b'y']
+        );
+        if !could_match_known {
+            self.mode = LineMode::Ignored;
+            self.prefix_len = 0;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn dispatch_event(&mut self) -> Option<Sse> {
+        self.retained_size = 0;
+        if !self.has_fields {
+            return None;
+        }
+        self.has_fields = false;
+        let data = if self.has_data {
+            self.has_data = false;
+            Some(std::mem::take(&mut self.data_buf))
+        } else {
+            None
+        };
+        Some(Sse {
+            event: self.event.take(),
+            data,
+            id: self.id.take(),
+            retry: self.retry.take(),
+        })
+    }
+
+    /// Processes one more byte slice inside an already-classified non-Prefix line mode.
+    #[inline]
+    fn feed_mode_bytes(&mut self, mut bytes: &[u8]) -> Result<(), BoundedSseStreamError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.strip_leading_space {
+            self.strip_leading_space = false;
+            if bytes[0] == b' ' {
+                self.charge_bytes(1)?;
+                self.line_raw_len = self.line_raw_len.saturating_add(1);
+                bytes = &bytes[1..];
+                if bytes.is_empty() {
+                    return Ok(());
                 }
             }
-            on_line(line);
-            self.partial_line.clear();
+        }
+
+        self.charge_bytes(bytes.len())?;
+        self.line_raw_len = self.line_raw_len.saturating_add(bytes.len());
+
+        match self.mode {
+            LineMode::DataValue => {
+                decode_utf8_streaming(&mut self.data_buf, &mut self.utf8_carry, bytes);
+            }
+            LineMode::EventValue => {
+                decode_utf8_streaming(&mut self.event_buf, &mut self.utf8_carry, bytes);
+            }
+            LineMode::IdValue => {
+                if bytes.contains(&0) {
+                    self.id_tainted = true;
+                    self.utf8_carry.len = 0;
+                    self.mode = LineMode::Ignored;
+                } else {
+                    decode_utf8_streaming(&mut self.id_buf, &mut self.utf8_carry, bytes);
+                }
+            }
+            LineMode::RetryValue => {
+                for &b in bytes {
+                    if !b.is_ascii_digit() {
+                        self.retry_valid = false;
+                        self.mode = LineMode::Ignored;
+                        break;
+                    }
+                    match self
+                        .retry_acc
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add((b - b'0') as u64))
+                    {
+                        Some(v) => self.retry_acc = v,
+                        None => {
+                            self.retry_valid = false;
+                            self.mode = LineMode::Ignored;
+                            break;
+                        }
+                    }
+                }
+            }
+            LineMode::Comment | LineMode::Ignored => {}
+            LineMode::Prefix => unreachable!("feed_mode_bytes called in Prefix mode"),
+        }
+        Ok(())
+    }
+
+    /// Completes a complete line in `LineMode::Prefix` given `self.prefix[..p_len]`
+    /// followed by `tail_before_nl`, where `self.first_line` has already been resolved
+    /// (so `self.prefix` contains no BOM).
+    #[inline]
+    fn finish_prefix_line(
+        &mut self,
+        tail_before_nl: &[u8],
+        total_raw_len: usize,
+    ) -> Result<(), BoundedSseStreamError> {
+        let p_len = self.prefix_len as usize;
+        self.prefix_len = 0;
+
+        // Fast path: no split prefix buffered from a previous chunk.
+        if p_len == 0 {
+            if tail_before_nl.is_empty() {
+                return Ok(());
+            }
+            if tail_before_nl[0] == b':' {
+                return Ok(());
+            }
+            self.retained_size = self
+                .retained_size
+                .saturating_add(total_raw_len)
+                .saturating_add(1);
+            if self.retained_size > self.max_size {
+                return Err(BoundedSseStreamError::EventTooLarge {
+                    max_size: self.max_size,
+                });
+            }
+            let head_len = tail_before_nl.len().min(6);
+            if let Some(colon) = tail_before_nl[..head_len].iter().position(|&b| b == b':') {
+                let name = &tail_before_nl[..colon];
+                let after_colon = &tail_before_nl[colon + 1..];
+                let value = after_colon.strip_prefix(b" ").unwrap_or(after_colon);
+                self.apply_field(name, value);
+            } else {
+                self.apply_bare_field(tail_before_nl);
+            }
+            return Ok(());
+        }
+
+        // Split-prefix path: combine `self.prefix[..p_len]` (at most 5 bytes of a known
+        // field name) with enough bytes from `tail_before_nl` to locate `:` or line end.
+        let mut head = [0u8; 6];
+        head[..p_len].copy_from_slice(&self.prefix[..p_len]);
+        let copy_tail = tail_before_nl.len().min(6 - p_len);
+        head[p_len..p_len + copy_tail].copy_from_slice(&tail_before_nl[..copy_tail]);
+        let combined = &head[..p_len + copy_tail];
+
+        if combined.is_empty() {
+            return Ok(());
+        }
+        if combined[0] == b':' {
+            return Ok(());
+        }
+
+        self.retained_size = self
+            .retained_size
+            .saturating_add(total_raw_len)
+            .saturating_add(1);
+        if self.retained_size > self.max_size {
+            return Err(BoundedSseStreamError::EventTooLarge {
+                max_size: self.max_size,
+            });
+        }
+
+        if let Some(colon) = combined.iter().position(|&b| b == b':') {
+            let name = &combined[..colon];
+            let after_colon = if colon + 1 > p_len {
+                &tail_before_nl[colon + 1 - p_len..]
+            } else {
+                // Colon was already inside `self.prefix`, so value starts at `tail_before_nl[0..]`.
+                tail_before_nl
+            };
+            let value = after_colon.strip_prefix(b" ").unwrap_or(after_colon);
+            self.apply_field(name, value);
+        } else {
+            self.apply_bare_field(combined);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn apply_field(&mut self, name: &[u8], value: &[u8]) {
+        match name {
+            b"data" => {
+                self.has_fields = true;
+                if self.has_data {
+                    self.data_buf.push('\n');
+                } else {
+                    self.has_data = true;
+                }
+                match std::str::from_utf8(value) {
+                    Ok(s) => push_str_exact(&mut self.data_buf, s),
+                    Err(_) => {
+                        decode_utf8_streaming(&mut self.data_buf, &mut self.utf8_carry, value);
+                        flush_utf8_carry(&mut self.data_buf, &mut self.utf8_carry);
+                    }
+                }
+            }
+            b"event" => {
+                self.has_fields = true;
+                set_lossy_utf8(&mut self.event, value);
+            }
+            b"id" if !value.contains(&0) => {
+                set_lossy_utf8(&mut self.id, value);
+            }
+            b"retry" => {
+                if let Some(ms) = parse_ascii_u64(value) {
+                    self.retry = Some(ms);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn apply_bare_field(&mut self, name: &[u8]) {
+        match name {
+            b"data" => {
+                self.has_fields = true;
+                if self.has_data {
+                    self.data_buf.push('\n');
+                } else {
+                    self.has_data = true;
+                }
+            }
+            b"event" => {
+                self.has_fields = true;
+                set_lossy_utf8(&mut self.event, b"");
+            }
+            b"id" => {
+                self.has_fields = true;
+                set_lossy_utf8(&mut self.id, b"");
+            }
+            _ => {}
+        }
+    }
+
+    /// Completes the current line at a `\r` or `\n` terminator.
+    #[inline]
+    fn finish_line(&mut self, tail_before_nl: &[u8]) -> Result<Option<Sse>, BoundedSseStreamError> {
+        self.charge_bytes(tail_before_nl.len())?;
+        let total_raw_len = self.line_raw_len.saturating_add(tail_before_nl.len());
+        self.line_raw_len = 0;
+
+        if self.first_line {
+            self.first_line = false;
+            let p_len = self.prefix_len as usize;
+            let total_line = p_len + tail_before_nl.len();
+            if total_line <= 8 {
+                let mut full = [0u8; 8];
+                full[..p_len].copy_from_slice(&self.prefix[..p_len]);
+                full[p_len..total_line].copy_from_slice(tail_before_nl);
+                let line = &full[..total_line];
+                let stripped = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+                self.prefix_len = 0;
+                self.strip_leading_space = false;
+
+                if stripped.is_empty() {
+                    return Ok(self.dispatch_event());
+                }
+                if stripped.starts_with(b":") {
+                    self.mode = LineMode::Prefix;
+                    return Ok(None);
+                }
+                self.retained_size = self
+                    .retained_size
+                    .saturating_add(total_raw_len)
+                    .saturating_add(1);
+                if self.retained_size > self.max_size {
+                    return Err(BoundedSseStreamError::EventTooLarge {
+                        max_size: self.max_size,
+                    });
+                }
+                if let Some(colon) = stripped.iter().position(|&b| b == b':') {
+                    let name = &stripped[..colon];
+                    let after_colon = &stripped[colon + 1..];
+                    let value = after_colon.strip_prefix(b" ").unwrap_or(after_colon);
+                    self.apply_field(name, value);
+                } else {
+                    self.apply_bare_field(stripped);
+                }
+                self.mode = LineMode::Prefix;
+                return Ok(None);
+            }
+
+            // `total_line > 8` with `first_line == true` can only occur when `self.prefix`
+            // holds the 3-byte BOM (stripped when `prefix_len == 3`, or split if somehow not).
+            // Note: `self.prefix` never exceeds 6 bytes, so `p_len == 3` with BOM or `p_len <= 6`
+            // without BOM.
+            if p_len >= 3 && self.prefix[..3] == [0xef, 0xbb, 0xbf] {
+                self.prefix.copy_within(3..p_len, 0);
+                self.prefix_len = (p_len - 3) as u8;
+            }
+            self.strip_leading_space = false;
+            let res = self.finish_prefix_line(tail_before_nl, total_raw_len);
+            self.mode = LineMode::Prefix;
+            return res.map(|()| None);
+        }
+
+        if self.mode == LineMode::Prefix {
+            self.strip_leading_space = false;
+            if self.prefix_len == 0 && tail_before_nl.is_empty() {
+                return Ok(self.dispatch_event());
+            }
+            self.finish_prefix_line(tail_before_nl, total_raw_len)?;
+            return Ok(None);
+        }
+
+        if !tail_before_nl.is_empty() {
+            self.feed_mode_bytes(tail_before_nl)?;
+        }
+
+        let mode = self.mode;
+        self.mode = LineMode::Prefix;
+        self.strip_leading_space = false;
+
+        if mode == LineMode::Comment {
+            return Ok(None);
+        }
+
+        // Every non-empty, non-comment line charges total_raw_len + 1.
+        self.retained_size = self
+            .retained_size
+            .saturating_add(total_raw_len)
+            .saturating_add(1);
+        if self.retained_size > self.max_size {
+            return Err(BoundedSseStreamError::EventTooLarge {
+                max_size: self.max_size,
+            });
+        }
+
+        match mode {
+            LineMode::DataValue => {
+                flush_utf8_carry(&mut self.data_buf, &mut self.utf8_carry);
+            }
+            LineMode::EventValue => {
+                flush_utf8_carry(&mut self.event_buf, &mut self.utf8_carry);
+                self.event = Some(std::mem::take(&mut self.event_buf));
+            }
+            LineMode::IdValue => {
+                if !self.id_tainted {
+                    flush_utf8_carry(&mut self.id_buf, &mut self.utf8_carry);
+                    self.id = Some(std::mem::take(&mut self.id_buf));
+                }
+            }
+            LineMode::RetryValue => {
+                if self.retry_valid {
+                    self.retry = Some(self.retry_acc);
+                }
+            }
+            LineMode::Prefix => unreachable!(),
+            LineMode::Comment => unreachable!(),
+            LineMode::Ignored => {}
+        }
+        Ok(None)
+    }
+
+    fn parse_next_event(&mut self, chunk: &[u8]) -> Result<ParseOutcome, BoundedSseStreamError> {
+        let mut pos = 0usize;
+        if self.previous_was_cr && !chunk.is_empty() {
+            self.previous_was_cr = false;
+            if chunk[0] == b'\n' {
+                pos = 1;
+            }
+        }
+
+        while pos < chunk.len() {
+            if self.mode == LineMode::Prefix {
+                // Handle BOM on the very first line before classifying prefixes.
+                if self.first_line {
+                    let p_len = self.prefix_len as usize;
+                    if p_len < 3 {
+                        let b = chunk[pos];
+                        let bom = [0xef, 0xbb, 0xbf];
+                        if b == bom[p_len] {
+                            self.charge_bytes(1)?;
+                            self.line_raw_len = self.line_raw_len.saturating_add(1);
+                            self.prefix[p_len] = b;
+                            self.prefix_len = (p_len + 1) as u8;
+                            pos += 1;
+                            if self.prefix_len == 3 {
+                                // Full BOM consumed; strip it and continue with `first_line = false`.
+                                self.first_line = false;
+                                self.prefix_len = 0;
+                            }
+                            continue;
+                        } else if b == b'\r' || b == b'\n' {
+                            let terminated_by_cr = b == b'\r';
+                            let ev = self.finish_line(&[])?;
+                            pos += 1;
+                            if terminated_by_cr {
+                                if let Some(&next) = chunk.get(pos) {
+                                    if next == b'\n' {
+                                        pos += 1;
+                                    }
+                                } else {
+                                    self.previous_was_cr = true;
+                                }
+                            }
+                            if let Some(sse) = ev {
+                                return Ok(ParseOutcome::Event(sse, pos));
+                            }
+                            continue;
+                        } else {
+                            // First line does not start with BOM; fall through to normal scanning.
+                            self.first_line = false;
+                        }
+                    }
+                }
+
+                let rest = &chunk[pos..];
+                let Some(nl_pos) = find_cr_or_lf(rest) else {
+                    // No newline in remaining chunk: feed prefix up to classification,
+                    // then stream the remainder directly into the active field mode.
+                    self.feed_prefix_chunk(rest)?;
+                    return Ok(ParseOutcome::NeedMore(chunk.len()));
+                };
+
+                let line_slice = &rest[..nl_pos];
+                let delim = rest[nl_pos];
+                let terminated_by_cr = delim == b'\r';
+
+                // Fast path for complete single-chunk lines when `!self.first_line`:
+                // avoid pushing into `self.prefix` only to immediately clear it.
+                let ev = self.finish_line(line_slice)?;
+                pos += nl_pos + 1;
+                if terminated_by_cr {
+                    if let Some(&next) = chunk.get(pos) {
+                        if next == b'\n' {
+                            pos += 1;
+                        }
+                    } else {
+                        self.previous_was_cr = true;
+                    }
+                }
+                if let Some(sse) = ev {
+                    return Ok(ParseOutcome::Event(sse, pos));
+                }
+            } else {
+                let rest = &chunk[pos..];
+                let Some(nl_pos) = find_cr_or_lf(rest) else {
+                    self.feed_mode_bytes(rest)?;
+                    return Ok(ParseOutcome::NeedMore(chunk.len()));
+                };
+                let ev = self.finish_line(&rest[..nl_pos])?;
+                let terminated_by_cr = rest[nl_pos] == b'\r';
+                pos += nl_pos + 1;
+                if terminated_by_cr {
+                    if let Some(&next) = chunk.get(pos) {
+                        if next == b'\n' {
+                            pos += 1;
+                        }
+                    } else {
+                        self.previous_was_cr = true;
+                    }
+                }
+                if let Some(sse) = ev {
+                    return Ok(ParseOutcome::Event(sse, pos));
+                }
+            }
+        }
+
+        Ok(ParseOutcome::NeedMore(pos))
+    }
+
+    #[inline]
+    fn feed_prefix_chunk(&mut self, mut rest: &[u8]) -> Result<(), BoundedSseStreamError> {
+        if !self.first_line && self.prefix_len == 0 {
+            let head_len = rest.len().min(6);
+            if let Some(colon) = rest[..head_len].iter().position(|&b| b == b':') {
+                self.charge_bytes(colon + 1)?;
+                let name = &rest[..colon];
+                rest = &rest[colon + 1..];
+                self.line_raw_len = self.line_raw_len.saturating_add(colon + 1);
+                self.mode = match name {
+                    b"" => LineMode::Comment,
+                    b"data" => {
+                        self.has_fields = true;
+                        if self.has_data {
+                            self.data_buf.push('\n');
+                        } else {
+                            self.has_data = true;
+                        }
+                        self.strip_leading_space = true;
+                        LineMode::DataValue
+                    }
+                    b"event" => {
+                        self.has_fields = true;
+                        self.event_buf.clear();
+                        self.strip_leading_space = true;
+                        LineMode::EventValue
+                    }
+                    b"id" => {
+                        self.id_tainted = false;
+                        self.id_buf.clear();
+                        self.strip_leading_space = true;
+                        LineMode::IdValue
+                    }
+                    b"retry" => {
+                        self.retry_acc = 0;
+                        self.retry_valid = true;
+                        self.strip_leading_space = true;
+                        LineMode::RetryValue
+                    }
+                    _ => LineMode::Ignored,
+                };
+                return self.feed_mode_bytes(rest);
+            }
+        }
+
+        self.charge_bytes(rest.len())?;
+        self.line_raw_len = self.line_raw_len.saturating_add(rest.len());
+
+        let mut p_len = self.prefix_len as usize;
+        if p_len < self.prefix.len() {
+            let take = (self.prefix.len() - p_len).min(rest.len());
+            self.prefix[p_len..p_len + take].copy_from_slice(&rest[..take]);
+            p_len += take;
+            self.prefix_len = p_len as u8;
+            rest = &rest[take..];
+            if self.try_classify_prefix() {
+                return self.feed_mode_bytes(rest);
+            }
+        } else {
+            self.mode = LineMode::Ignored;
+            self.prefix_len = 0;
+            return self.feed_mode_bytes(rest);
         }
         Ok(())
     }
 }
 
-/// sse-stream 0.2 rejects unknown and repeated fields. Forward data in order and
-/// emit only the last valid event, id and retry lines at the event boundary.
-#[derive(Default)]
-struct SseLineNormalizer {
-    event: Option<String>,
-    id: Option<String>,
-    retry: Option<String>,
-}
-
-impl SseLineNormalizer {
-    fn push_line(&mut self, line: &[u8], output: &mut String) {
-        if line.is_empty() {
-            for field in [self.event.take(), self.id.take(), self.retry.take()]
-                .into_iter()
-                .flatten()
-            {
-                output.push_str(&field);
-            }
-            output.push('\n');
-            return;
-        }
-
-        let line = String::from_utf8_lossy(line);
-        let (name, value) = line.split_once(':').unwrap_or((&line, ""));
-        let field = match name {
-            "data" => {
-                output.push_str("data:");
-                output.push_str(value);
-                output.push('\n');
-                return;
-            }
-            "event" => &mut self.event,
-            "id" if !value.contains('\0') => &mut self.id,
-            "retry" => {
-                let digits = value.strip_prefix(' ').unwrap_or(value);
-                if !digits.bytes().all(|b| b.is_ascii_digit()) || digits.parse::<u64>().is_err() {
-                    return;
-                }
-                &mut self.retry
-            }
-            _ => return,
-        };
-        // Preserve the optional space after ':' for the decoder to remove exactly once.
-        *field = Some(format!("{name}:{value}\n"));
+#[inline]
+fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
     }
+    let mut val = 0u64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(val)
 }
 
 pin_project_lite::pin_project! {
     struct BoundedSseByteStream<S> {
         #[pin]
         inner: S,
-        limiter: SseEventSizeLimiter,
-        normalizer: SseLineNormalizer,
+        parser: SseParser,
+        pending: Bytes,
+        pending_offset: usize,
         failed: bool,
     }
 }
@@ -152,37 +936,64 @@ where
     S: Stream<Item = Result<Bytes, E>>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    type Item = Result<Bytes, BoundedSseStreamError>;
+    type Item = Result<Sse, SseError>;
 
     fn poll_next(
         self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
-        if *this.failed {
-            return Poll::Ready(None);
-        }
+        loop {
+            if *this.failed {
+                return Poll::Ready(None);
+            }
 
-        match ready!(this.inner.as_mut().poll_next(cx)) {
-            Some(Ok(chunk)) => {
-                let mut output = String::new();
-                let result = this.limiter.observe(&chunk, |line| {
-                    this.normalizer.push_line(line, &mut output);
-                });
-                if result.is_err() {
-                    *this.failed = true;
-                    Poll::Ready(Some(Err(BoundedSseStreamError::EventTooLarge {
-                        max_size: this.limiter.max_size,
-                    })))
-                } else {
-                    Poll::Ready(Some(Ok(Bytes::from(output))))
+            if *this.pending_offset < this.pending.len() {
+                match this
+                    .parser
+                    .parse_next_event(&this.pending[*this.pending_offset..])
+                {
+                    Ok(ParseOutcome::Event(sse, consumed)) => {
+                        *this.pending_offset += consumed;
+                        if *this.pending_offset >= this.pending.len() {
+                            *this.pending = Bytes::new();
+                            *this.pending_offset = 0;
+                        }
+                        return Poll::Ready(Some(Ok(sse)));
+                    }
+                    Ok(ParseOutcome::NeedMore(consumed)) => {
+                        *this.pending_offset += consumed;
+                        if *this.pending_offset >= this.pending.len() {
+                            *this.pending = Bytes::new();
+                            *this.pending_offset = 0;
+                        }
+                    }
+                    Err(err) => {
+                        *this.failed = true;
+                        *this.pending = Bytes::new();
+                        *this.pending_offset = 0;
+                        return Poll::Ready(Some(Err(SseError::Body(Box::new(err)))));
+                    }
                 }
             }
-            Some(Err(error)) => {
-                *this.failed = true;
-                Poll::Ready(Some(Err(BoundedSseStreamError::Source(Box::new(error)))))
+
+            match ready!(this.inner.as_mut().poll_next(cx)) {
+                Some(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        *this.pending = chunk;
+                        *this.pending_offset = 0;
+                    }
+                }
+                Some(Err(error)) => {
+                    *this.failed = true;
+                    *this.pending = Bytes::new();
+                    *this.pending_offset = 0;
+                    return Poll::Ready(Some(Err(SseError::Body(Box::new(
+                        BoundedSseStreamError::Source(Box::new(error)),
+                    )))));
+                }
+                None => return Poll::Ready(None),
             }
-            None => Poll::Ready(None),
         }
     }
 }
@@ -192,13 +1003,14 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let stream = BoundedSseByteStream {
+    BoundedSseByteStream {
         inner: stream,
-        limiter: SseEventSizeLimiter::new(max_event_size),
-        normalizer: SseLineNormalizer::default(),
+        parser: SseParser::new(max_event_size),
+        pending: Bytes::new(),
+        pending_offset: 0,
         failed: false,
-    };
-    SseStream::from_bytes_stream(stream).boxed()
+    }
+    .boxed()
 }
 
 fn is_event_too_large_error(error: &SseError) -> bool {
@@ -1238,5 +2050,151 @@ mod tests {
         assert!(stream.next().await.is_none());
         assert_eq!(polls.load(Ordering::Relaxed), 1);
         assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_and_multibyte_utf8_split_across_every_boundary() {
+        let payload = Bytes::from_static(
+            b"\xef\xbb\xbfdata: a\xe0\xa0b \xed\x95\x9c \xf0\x9f\x98\x80 \xff\r\nid: \xe0\x80x\xe0\xa0y\n\ndata: \xf0\x9f\n\n",
+        );
+        let expected = vec![
+            Sse::default()
+                .data(format!(
+                    "a\u{fffd}b 한 😀 {}",
+                    String::from_utf8_lossy(b"\xff")
+                ))
+                .id(format!(
+                    "{}x{}y",
+                    String::from_utf8_lossy(b"\xe0\x80"),
+                    String::from_utf8_lossy(b"\xe0\xa0"),
+                )),
+            Sse::default().data("\u{fffd}"),
+        ];
+
+        // Single chunk
+        let mut stream = bounded_sse_stream(
+            futures::stream::iter([Ok::<_, std::io::Error>(payload.clone())]),
+            1024,
+        );
+        let mut got = Vec::new();
+        while let Some(ev) = stream.next().await {
+            got.push(ev.unwrap());
+        }
+        assert_eq!(got, expected);
+
+        // Every 2-chunk split
+        for split in 0..=payload.len() {
+            let src = futures::stream::iter([
+                Ok::<_, std::io::Error>(payload.slice(..split)),
+                Ok(payload.slice(split..)),
+            ]);
+            let mut stream = bounded_sse_stream(src, 1024);
+            let mut got = Vec::new();
+            while let Some(ev) = stream.next().await {
+                got.push(ev.unwrap());
+            }
+            assert_eq!(got, expected, "2-chunk split at {split}");
+        }
+
+        // 1-byte chunks
+        let one_byte_chunks: Vec<_> = (0..payload.len())
+            .map(|i| Ok::<_, std::io::Error>(payload.slice(i..i + 1)))
+            .collect();
+        let mut stream = bounded_sse_stream(futures::stream::iter(one_byte_chunks), 1024);
+        let mut got = Vec::new();
+        while let Some(ev) = stream.next().await {
+            got.push(ev.unwrap());
+        }
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn empty_chunks_between_cr_and_lf_and_bom_limits() {
+        let src = futures::stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"data: a\r")),
+            Ok(Bytes::new()),
+            Ok(Bytes::from_static(b"\n")),
+            Ok(Bytes::new()),
+            Ok(Bytes::from_static(b"\r\ndata: b\n\n")),
+        ]);
+        let mut stream = bounded_sse_stream(src, 16);
+        assert_eq!(
+            stream.next().await.unwrap().unwrap().data.as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            stream.next().await.unwrap().unwrap().data.as_deref(),
+            Some("b")
+        );
+        assert!(stream.next().await.is_none());
+
+        // BOM bytes are charged before stripping: 3 (BOM) + 7 ("data: a") + 1 (newline) = 11.
+        let bom_body = Bytes::from_static(b"\xef\xbb\xbfdata: a\n\n");
+        let mut too_small = bounded_sse_stream(
+            futures::stream::iter([Ok::<_, std::io::Error>(bom_body.clone())]),
+            10,
+        );
+        assert!(is_event_too_large_error(
+            &too_small.next().await.unwrap().unwrap_err()
+        ));
+
+        let mut exact = bounded_sse_stream(
+            futures::stream::iter([Ok::<_, std::io::Error>(bom_body)]),
+            11,
+        );
+        assert_eq!(
+            exact.next().await.unwrap().unwrap().data.as_deref(),
+            Some("a")
+        );
+        assert!(exact.next().await.is_none());
+
+        // BOM followed by comment does not add to retained_size (3 BOM + 4 comment = 7).
+        let mut comment_stream = bounded_sse_stream(
+            futures::stream::iter([
+                Ok::<_, std::io::Error>(Bytes::from_static(b"\xef\xbb\xbf: hi\n")),
+                Ok(Bytes::from_static(b": hi\n")),
+            ]),
+            7,
+        );
+        assert!(comment_stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn valid_event_before_oversized_event_in_same_chunk() {
+        let chunk = Bytes::from_static(b"data: ok\n\ndata: 0123456789abcdef\n\n");
+        let mut stream =
+            bounded_sse_stream(futures::stream::iter([Ok::<_, std::io::Error>(chunk)]), 16);
+        assert_eq!(
+            stream.next().await.unwrap().unwrap().data.as_deref(),
+            Some("ok")
+        );
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert!(is_event_too_large_error(&err));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn byte_by_byte_streaming_multi_event_equivalence() {
+        let payload = Bytes::from_static(
+            "\u{feff}: first comment\r\nfoo: ignored\nevent: first\nevent: message\rid: old\nid: bad\0id\nid: 42\rretry: bad\nretry: 250\ndata: line1\r\ndata\ndata: line3\r\r: ping\ndata: second\n\n".as_bytes(),
+        );
+        let expected = vec![
+            Sse::default()
+                .event("message")
+                .id("42")
+                .retry(250)
+                .data("line1\n\nline3"),
+            Sse::default().data("second"),
+        ];
+
+        let one_byte_chunks: Vec<_> = (0..payload.len())
+            .map(|i| Ok::<_, std::io::Error>(payload.slice(i..i + 1)))
+            .collect();
+        let mut stream = bounded_sse_stream(futures::stream::iter(one_byte_chunks), 1024);
+        let mut got = Vec::new();
+        while let Some(ev) = stream.next().await {
+            got.push(ev.unwrap());
+        }
+        assert_eq!(got, expected);
     }
 }
