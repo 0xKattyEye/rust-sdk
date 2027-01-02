@@ -21,6 +21,7 @@ mod serde_impl;
 mod skill;
 mod task;
 mod tool;
+mod union_decode;
 pub use annotated::*;
 pub use capabilities::*;
 pub use content::*;
@@ -5011,7 +5012,7 @@ macro_rules! ts_union {
         ts_union!(@declare_end $U { $($declared)* } );
     };
     (@declare_end $U:ident { $($declared:tt)* }) => {
-        #[derive(Debug, Serialize, Deserialize, Clone)]
+        #[derive(Debug, Serialize, Clone)]
         #[serde(untagged)]
         #[allow(clippy::large_enum_variant)]
         #[non_exhaustive]
