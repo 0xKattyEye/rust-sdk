@@ -164,7 +164,7 @@ impl ResourceTemplate {
 }
 
 /// The contents of a specific resource or sub-resource.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Serialize, Clone, PartialEq)]
 #[serde(untagged)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[non_exhaustive]
@@ -187,6 +187,56 @@ pub enum ResourceContents {
         #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
         meta: Option<MetaObject>,
     },
+}
+
+fn deserialize_present_option<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+impl<'de> Deserialize<'de> for ResourceContents {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Helper {
+            uri: String,
+            mime_type: Option<String>,
+            #[serde(default, deserialize_with = "deserialize_present_option")]
+            text: Option<String>,
+            #[serde(default, deserialize_with = "deserialize_present_option")]
+            blob: Option<String>,
+            #[serde(rename = "_meta")]
+            meta: Option<MetaObject>,
+        }
+
+        let helper = Helper::deserialize(deserializer)?;
+        match (helper.text, helper.blob) {
+            (Some(text), None) => Ok(ResourceContents::TextResourceContents {
+                uri: helper.uri,
+                mime_type: helper.mime_type,
+                text,
+                meta: helper.meta,
+            }),
+            (None, Some(blob)) => Ok(ResourceContents::BlobResourceContents {
+                uri: helper.uri,
+                mime_type: helper.mime_type,
+                blob,
+                meta: helper.meta,
+            }),
+            (Some(_), Some(_)) => Err(serde::de::Error::custom(
+                "ResourceContents must not contain both `text` and `blob`",
+            )),
+            (None, None) => Err(serde::de::Error::custom(
+                "ResourceContents must contain either `text` or `blob`",
+            )),
+        }
+    }
 }
 
 impl ResourceContents {
@@ -306,5 +356,91 @@ mod tests {
             ResourceTemplate::new("file:///{path}", "template").with_meta(MetaObject::default());
         let json = serde_json::to_value(&resource_template).unwrap();
         assert!(json.get("_meta").is_some());
+    }
+
+    #[test]
+    fn test_resource_contents_rejects_ambiguous_or_null_payloads() {
+        for invalid in [
+            serde_json::json!({
+                "uri": "file:///ambiguous",
+                "text": "hello",
+                "blob": "aGVsbG8="
+            }),
+            serde_json::json!({
+                "uri": "file:///invalid-blob",
+                "text": "hello",
+                "blob": 123
+            }),
+            serde_json::json!({
+                "uri": "file:///null-text",
+                "text": null,
+                "blob": "aGVsbG8="
+            }),
+            serde_json::json!({
+                "uri": "file:///null-blob",
+                "text": "hello",
+                "blob": null
+            }),
+            serde_json::json!({
+                "uri": "file:///empty"
+            }),
+        ] {
+            assert!(
+                serde_json::from_value::<ResourceContents>(invalid.clone()).is_err(),
+                "expected ResourceContents deserialization to reject: {invalid}"
+            );
+            assert!(
+                serde_json::from_value::<crate::model::EmbeddedResource>(serde_json::json!({
+                    "type": "resource",
+                    "resource": invalid
+                }))
+                .is_err(),
+                "expected EmbeddedResource deserialization to reject: {invalid}"
+            );
+        }
+
+        let text: ResourceContents = serde_json::from_value(serde_json::json!({
+            "uri": "file:///doc.txt",
+            "mimeType": "text/plain",
+            "text": "hello",
+            "_meta": { "source": "unit-test" },
+            "vendorExtra": true
+        }))
+        .unwrap();
+        assert_eq!(
+            text,
+            ResourceContents::TextResourceContents {
+                uri: "file:///doc.txt".to_string(),
+                mime_type: Some("text/plain".to_string()),
+                text: "hello".to_string(),
+                meta: Some(MetaObject(
+                    [("source".to_string(), serde_json::json!("unit-test"))]
+                        .into_iter()
+                        .collect()
+                )),
+            }
+        );
+
+        let blob: ResourceContents = serde_json::from_value(serde_json::json!({
+            "uri": "file:///bin.dat",
+            "mimeType": "application/octet-stream",
+            "blob": "aGVsbG8=",
+            "_meta": { "source": "unit-test" },
+            "vendorExtra": true
+        }))
+        .unwrap();
+        assert_eq!(
+            blob,
+            ResourceContents::BlobResourceContents {
+                uri: "file:///bin.dat".to_string(),
+                mime_type: Some("application/octet-stream".to_string()),
+                blob: "aGVsbG8=".to_string(),
+                meta: Some(MetaObject(
+                    [("source".to_string(), serde_json::json!("unit-test"))]
+                        .into_iter()
+                        .collect()
+                )),
+            }
+        );
     }
 }
